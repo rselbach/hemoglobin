@@ -1,0 +1,161 @@
+namespace hemoglobin
+
+@derive(std.Json)
+priv struct Environment {
+    name: str
+    base: str
+}
+
+@derive(std.Json)
+priv struct Environments {
+    items: Vec<Environment>
+    active: u64
+}
+
+priv fn default_environments() -> Environments {
+    Environments { active: 0, items: [
+        Environment { name: "Development", base: "http://localhost:8080" }
+        Environment { name: "Staging", base: "https://api.staging.gcc.example" }
+    ] }
+}
+
+@derive(Copy, Eq)
+priv enum EnvironmentMode { Edit, Create, ConfirmDelete }
+
+priv struct EnvironmentForm {
+    mode: EnvironmentMode = .Edit
+    name: str = ""
+    base: str = ""
+    error: str = ""
+}
+
+priv fn valid_base(base: str) -> bool {
+    if base.is_empty() || base.contains("?") || base.contains("#") { return false }
+    // gRPC also accepts a bare host:port.
+    let address = if base.contains("://") { base.clone() } else {
+        if !base.contains(":") { return false }
+        "http://$base"
+    }
+    let _ = http.parse_url(address) ?? return false
+    true
+}
+
+priv fn load_environments(dir: str) -> Environments needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, Problem } {
+    let path = std.path.join(dir,"environments.json")
+    if dir.is_empty() || !std.sys.Fs.exists(path)? { return default_environments() }
+    let data = std.json.decode<Environments>(std.sys.Fs.read_text(path)?)?
+    if data.active >= data.items.len() { fail Problem { message: "Missing active environment." } }
+    let seen = Set.new<str>()
+    for item in data.items {
+        let name = std.text.lower(item.name.trim())
+        if name.is_empty() || !seen.insert(name.clone()) || !valid_base(item.base) {
+            fail Problem { message: "Invalid environment." }
+        }
+    }
+    data
+}
+
+priv fn edit_environment(mut s: State) {
+    let current = s.env.items[s.env.active]
+    s.env_form = EnvironmentForm { name: current.name.clone(), base: current.base.clone() }
+}
+
+priv fn submit_environment(mut s: State) {
+    let name = s.env_form.name.trim()
+    let base = s.env_form.base.trim()
+    if name.is_empty() { s.env_form.error = "Enter an environment name."; return }
+    let creating = s.env_form.mode == .Create
+    for i in 0..s.env.items.len() {
+        if (creating || i != s.env.active) && std.text.lower(s.env.items[i].name) == std.text.lower(name) {
+            s.env_form.error = "That environment name is already in use."
+            return
+        }
+    }
+    if !valid_base(base) { s.env_form.error = "Enter an HTTP(S) base URL or host:port."; return }
+    let item = Environment { name, base }
+    let next = s.env.clone()
+    if creating {
+        next.active = next.items.len()
+        next.items.push(move item)
+    } else { next.items[next.active] = move item }
+    s.pending_env = .Some(move next)
+}
+
+priv fn persist_environments(mut s: State, dir: str) needs { std.sys.Fs } {
+    let .Some(next) = std.mem.replace(mut s.pending_env,Option<Environments>.None) else { return }
+    if dir.is_empty() { s.env_form.error = "No writable environment location."; return }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir,"environments.json"),std.json.encode(next))?
+    } catch {
+        std.sys.IoError { .. } => { s.env_form.error = "Could not save environments. Try again."; return }
+    }
+    s.env = move next
+    s.menu = .None
+}
+
+test "custom environments survive restart independently of the collection" {
+    provide { std.sys.MemFs } {
+        let s = new_state(starters())
+        s.env = load_environments("home")?
+        let c = ui.Cmds.new<Msg>()
+        update(mut s,.NewEnvironment,mut c)
+        update(mut s,.EnvironmentName(" Greendale "),mut c)
+        update(mut s,.BaseUrl("https://greendale.example/api"),mut c)
+        update(mut s,.SaveEnvironment,mut c)
+        persist_environments(mut s,"home")
+        assert !std.sys.Fs.exists("home/requests.json")?
+        let reopened = new_state(starters())
+        reopened.env = load_environments("home")?
+        assert reopened.env.active == 2 && reopened.env.items[2].name == "Greendale"
+        assert resolved(reopened).url == "https://greendale.example/api/v1/students"
+        update(mut reopened,.Pick(.Dropdown(.Environment,2)),mut c)
+        update(mut reopened,.EnvironmentName("Greendale College"),mut c)
+        update(mut reopened,.BaseUrl("localhost:50051"),mut c)
+        update(mut reopened,.SaveEnvironment,mut c)
+        persist_environments(mut reopened,"home")
+        let renamed = load_environments("home")?
+        assert renamed.items.len() == 3 && renamed.items[2].name == "Greendale College"
+        assert renamed.items[2].base == "localhost:50051"
+        update(mut reopened,.Environment(1),mut c)
+        persist_environments(mut reopened,"home")
+        assert load_environments("home")?.active == 1
+        update(mut reopened,.DeleteEnvironment,mut c)
+        assert reopened.pending_env is .None
+        update(mut reopened,.DeleteEnvironment,mut c)
+        persist_environments(mut reopened,"home")
+        let remaining = load_environments("home")?
+        assert remaining.items.len() == 2 && remaining.active == 0
+    }
+}
+
+test "invalid, cancelled and failed environment edits leave saved endpoints alone" {
+    provide { std.sys.MemFs } {
+        let s = new_state(starters())
+        let c = ui.Cmds.new<Msg>()
+        update(mut s,.Environment(1),mut c)
+        persist_environments(mut s,"home")
+        let original = std.sys.Fs.read_text("home/environments.json")?
+        update(mut s,.NewEnvironment,mut c)
+        update(mut s,.BaseUrl("https://greendale.example"),mut c)
+        for name in ["   "," staging "] {
+            update(mut s,.EnvironmentName(name.clone()),mut c)
+            update(mut s,.SaveEnvironment,mut c)
+            assert !s.env_form.error.is_empty() && s.pending_env is .None
+        }
+        update(mut s,.EnvironmentName("Greendale"),mut c)
+        update(mut s,.BaseUrl("bad address"),mut c)
+        update(mut s,.SaveEnvironment,mut c)
+        assert !s.env_form.error.is_empty() && s.pending_env is .None
+        update(mut s,.Pick(.None),mut c)
+        update(mut s,.Pick(.Dropdown(.Environment,1)),mut c)
+        assert s.env_form.name == "Staging"
+        update(mut s,.BaseUrl("https://greendale.example"),mut c)
+        update(mut s,.SaveEnvironment,mut c)
+        persist_environments(mut s,"home/environments.json")
+        assert !s.env_form.error.is_empty() && s.env_form.base == "https://greendale.example"
+        assert s.env.items[1].base == "https://api.staging.gcc.example"
+        assert std.sys.Fs.read_text("home/environments.json")? == original
+    }
+}

@@ -1,0 +1,333 @@
+namespace hemoglobin
+
+// proto.gen resolves names and validates the schema. The client needs the same
+// conversion at runtime for services which weren't known when it was built.
+priv fn fields(schema: proto.gen.Schema, name: str) -> Vec<proto.gen.Field> fails { Problem } {
+    for file in schema.files {
+        for message in file.messages {
+            if message.full_name != name { continue }
+            let result: Vec<proto.gen.Field> = []
+            for member in message.members {
+                match member {
+                    .Field { field } => result.push(field.clone())
+                    .Oneof { oneof } => for f in oneof.fields { result.push(f.clone()) }
+                }
+            }
+            return result
+        }
+    }
+    fail Problem { message: "Unknown message $name" }
+}
+
+priv fn enum_values(schema: proto.gen.Schema, name: str) -> Vec<proto.gen.EnumValue> {
+    for file in schema.files {
+        for e in file.enums { if e.full_name == name { return e.values.clone() } }
+    }
+    []
+}
+
+priv fn json_key(f: proto.gen.Field) -> str {
+    if f.json_name is .Some(key) { return key.clone() }
+    let out = ""
+    let upper = false
+    for i in 0..f.name.len() {
+        if f.name.byte(i) == '_' { upper = true; continue }
+        let part = f.name[i..i+1]
+        out.push(if upper { std.text.upper(part) } else { part.clone() })
+        upper = false
+    }
+    out
+}
+
+priv fn write_value(mut w: proto.Writer, schema: proto.gen.Schema, typ: proto.gen.TypeRef,
+                    n: proto.FieldNumber, value: std.json.Value, depth: u64)
+                    fails { Problem, std.Malformed, std.Overflow } {
+    let raw = value.as_str() ?? value.encode()
+    match typ {
+        .Message { name } => w.message(n, encode_message(schema, name, value, depth+1)?)
+        .Enum { name } => {
+            for e in enum_values(schema, name) {
+                if e.name == raw { w.present_enum_i32(n, e.number); return }
+            }
+            w.present_enum_i32(n, std.num.parse_i32(raw)?)
+        }
+        .Scalar { scalar } => match scalar {
+            .String => {
+                let .Some(s) = value.as_str() else { fail Problem { message: "Expected a string" } }
+                w.present_string(n, s)
+            }
+            .Bytes => w.present_bytes(n, std.enc.base64_decode_vec(raw, .Standard)?)
+            .Bool => {
+                let .Some(b) = value.as_bool() else { fail Problem { message: "Expected true or false" } }
+                w.present_bool(n, b)
+            }
+            .Int32 => w.present_int32(n, std.num.parse_i32(raw)?)
+            .Uint32 => w.present_uint32(n, std.num.parse_u32(raw)?)
+            .Sint32 => w.present_sint32(n, std.num.parse_i32(raw)?)
+            .Fixed32 => w.present_fixed32(n, std.num.parse_u32(raw)?)
+            .Sfixed32 => w.present_sfixed32(n, std.num.parse_i32(raw)?)
+            .Int64 => w.present_int64(n, std.num.parse_i64(raw)?)
+            .Uint64 => w.present_uint64(n, std.num.parse_u64(raw)?)
+            .Sint64 => w.present_sint64(n, std.num.parse_i64(raw)?)
+            .Fixed64 => w.present_fixed64(n, std.num.parse_u64(raw)?)
+            .Sfixed64 => w.present_sfixed64(n, std.num.parse_i64(raw)?)
+            .Float => w.present_float(n, std.num.parse_f64(raw)?.to_f32())
+            .Double => w.present_double(n, std.num.parse_f64(raw)?)
+        }
+    }
+}
+
+priv fn encode_message(schema: proto.gen.Schema, name: str, obj: std.json.Value, depth: u64 = 0)
+    -> Vec<u8> fails { Problem, std.Malformed, std.Overflow } {
+    if depth > 48 || !obj.is_object() { fail Problem { message: "Expected a JSON object for $name" } }
+    let w = proto.Writer.new()
+    let count: u64 = 0
+    for f in fields(schema, name)? {
+        let value = obj.get(json_key(f)) ?? (obj.get(f.name) ?? continue)
+        count += 1
+        if value.is_null() { continue }
+        let .Some(n) = proto.FieldNumber.check(f.number) else { fail Problem { message: "Invalid field number" } }
+        let typ = match f.typ {
+            .Map { key, value: element } => {
+                encode_map(mut w, schema, n, key, element, value, depth)?
+                continue
+            }
+            .Plain { typ } => typ.clone()
+        }
+        if f.label is .Repeated {
+            if !value.is_array() { fail Problem { message: "Expected an array for ${f.name}" } }
+            for i in 0..value.len() {
+                let entry = value.at(i) ?? continue
+                write_value(mut w, schema, typ, n, entry, depth)?
+            }
+        } else { write_value(mut w, schema, typ, n, value, depth)? }
+    }
+    if count != obj.len() { fail Problem { message: "Unknown or duplicate JSON field in $name" } }
+    w.finish()
+}
+
+priv fn read_value(r: proto.Reader, data: [u8], field: proto.Field, schema: proto.gen.Schema,
+                   typ: proto.gen.TypeRef, depth: u64) -> str fails { Problem, proto.Error } {
+    match typ {
+        .Message { name } => decode_message(schema, name, r.bytes_view(data, field)?, depth+1)?
+        .Enum { name } => {
+            let number = r.enum_i32(data, field)?
+            for e in enum_values(schema, name) {
+                if e.number == number { return std.json.encode(e.name) }
+            }
+            "$number"
+        }
+        .Scalar { scalar } => match scalar {
+            .String => std.json.encode(r.string(data, field)?)
+            .Bytes => std.json.encode(std.enc.base64_str(r.bytes_view(data, field)?, .Standard))
+            .Bool => std.json.encode(r.bool(data, field)?)
+            .Int32 => std.json.encode(r.int32(data, field)?)
+            .Uint32 => std.json.encode(r.uint32(data, field)?)
+            .Sint32 => std.json.encode(r.sint32(data, field)?)
+            .Fixed32 => std.json.encode(r.fixed32(data, field)?)
+            .Sfixed32 => std.json.encode(r.sfixed32(data, field)?)
+            .Int64 => std.json.encode("${r.int64(data, field)?}")
+            .Uint64 => std.json.encode("${r.uint64(data, field)?}")
+            .Sint64 => std.json.encode("${r.sint64(data, field)?}")
+            .Fixed64 => std.json.encode("${r.fixed64(data, field)?}")
+            .Sfixed64 => std.json.encode("${r.sfixed64(data, field)?}")
+            .Double => std.json.encode(r.double(data, field)?)
+            .Float => std.json.encode(r.float(data, field)?.to_f64())
+        }
+    }
+}
+
+priv fn decode_message(schema: proto.gen.Schema, name: str, data: [u8], depth: u64 = 0)
+    -> str fails { Problem, proto.Error } {
+    if depth > 48 { fail Problem { message: "Message nesting too deep" } }
+    let defs = fields(schema, name)?
+    let values = Vec.filled<str>(defs.len(), "")
+    let r = proto.Reader.new(data, proto.Options {})?
+    while r.next(data)? is .Some(field) {
+        for i in 0..defs.len() {
+            let f = defs[i]
+            if f.number != field.number() { continue }
+            let json = match f.typ {
+                .Map { key, value } => decode_entry(schema, r.bytes_view(data, field)?, key, value, depth)?
+                .Plain { typ } if f.label is .Repeated => repeated(r, data, field, schema, typ, depth)?
+                .Plain { typ } => read_value(r, data, field, schema, typ, depth)?
+            }
+            if json.is_empty() { break }
+            if f.label is .Repeated || f.typ is .Map { .. } {
+                if !values[i].is_empty() { values[i].push(",") }
+                values[i].push(json)
+            } else { values[i] = move json }
+            break
+        }
+    }
+    let entries: Vec<str> = []
+    for i in 0..defs.len() {
+        if values[i].is_empty() { continue }
+        let encoded = if defs[i].typ is .Map { .. } { "{${values[i]}}" } else if defs[i].label is .Repeated { "[${values[i]}]" } else { values[i].clone() }
+        entries.push("${std.json.encode(json_key(defs[i]))}:$encoded")
+    }
+    "{${std.text.join(entries, ",")}}"
+}
+
+test "runtime protobuf JSON roundtrip handles nesting, repeated values, enums and 64-bit IDs" {
+    let source = proto.gen.SourceFile { path: "campus.proto", source: r#"
+        syntax = "proto3";
+        package greendale;
+        enum Status { UNKNOWN = 0; ENROLLED = 1; }
+        message Course { string title = 1; }
+        message Student { uint64 student_id = 1; repeated Course courses = 2; Status status = 3; map<string, int32> grades = 4; repeated int32 years = 5; }
+        service Campus { rpc Get(Student) returns (Student); }
+    "# }
+    let .Some(schema) = proto.gen.build_schema_grpc([source]).schema else { assert false; return }
+    let m = schema.files[0].messages[1].full_name
+    let body = r#"{"studentId":"9007199254740993","courses":[{"title":"Spanish"},{"title":"Pottery"}],"status":"ENROLLED","grades":{"Spanish":95},"years":[1,2]}"#
+    let bytes = encode_message(schema, m, std.json.Value.parse(body)?)?
+    assert decode_message(schema, m, bytes)? == body
+    let packed = proto.Writer.new()
+    packed.packed_int32(5, [1,2,3])
+    assert decode_message(schema, m, packed.finish())? == r#"{"years":[1,2,3]}"#
+    let invalid: Option<Vec<u8>> = try encode_message(schema, m, std.json.Value.parse(r#"{"extra":1}"#)?)
+    assert invalid.is_none()
+}
+
+priv fn map_scalar(key: proto.gen.MapKey) -> proto.gen.Scalar {
+    match key {
+        .Int32 => .Int32
+        .Int64 => .Int64
+        .Uint32 => .Uint32
+        .Uint64 => .Uint64
+        .Sint32 => .Sint32
+        .Sint64 => .Sint64
+        .Fixed32 => .Fixed32
+        .Fixed64 => .Fixed64
+        .Sfixed32 => .Sfixed32
+        .Sfixed64 => .Sfixed64
+        .Bool => .Bool
+        .String => .String
+    }
+}
+
+priv fn encode_map(mut w: proto.Writer, schema: proto.gen.Schema, n: proto.FieldNumber, key: proto.gen.MapKey,
+                   typ: proto.gen.TypeRef, obj: std.json.Value, depth: u64) fails { Problem, std.Malformed, std.Overflow } {
+    let .Object { keys, values } = obj else { fail Problem { message: "Expected an object for map entries" } }
+    for i in 0..keys.len() {
+        let pair = proto.Writer.new()
+        let k: std.json.Value = if key is .Bool {
+            if keys[i] != "true" && keys[i] != "false" { fail Problem { message: "Invalid boolean map key" } }
+            .Bool { value: keys[i] == "true" }
+        } else { .Str { value: keys[i].clone() } }
+        write_value(mut pair, schema, .Scalar { scalar: map_scalar(key) }, 1, k, depth)?
+        write_value(mut pair, schema, typ, 2, values[i], depth)?
+        w.message(n, pair.finish())
+    }
+}
+
+priv fn decode_entry(schema: proto.gen.Schema, data: [u8], key: proto.gen.MapKey,
+                     typ: proto.gen.TypeRef, depth: u64) -> str fails { Problem, proto.Error } {
+    let reader = proto.Reader.new(data, proto.Options {})?
+    let k = match key { .String => "\"\"", .Bool => "\"false\"", _ => "\"0\"" }
+    let value = match typ {
+        .Message { .. } => "{}"
+        .Scalar { scalar: .Bool } => "false"
+        .Scalar { scalar: .String } | .Scalar { scalar: .Bytes } => "\"\""
+        _ => "0"
+    }
+    while reader.next(data)? is .Some(f) {
+        if f.number() == 1 {
+            let raw = read_value(reader, data, f, schema, .Scalar { scalar: map_scalar(key) }, depth)?
+            k = if raw.starts_with("\"") { raw.clone() } else { std.json.encode(raw) }
+        } else if f.number() == 2 {
+            value = read_value(reader, data, f, schema, typ, depth)?
+        }
+    }
+    "$k:$value"
+}
+
+// Packed primitives share one length-delimited field. Use proto's readers
+// for both encoding forms so mixed packed/unpacked chunks retain wire order.
+priv fn repeated(r: proto.Reader, data: [u8], f: proto.Field, schema: proto.gen.Schema,
+                 typ: proto.gen.TypeRef, depth: u64) -> str fails { Problem, proto.Error } {
+    let out: Vec<str> = []
+    match typ {
+        .Message { .. } | .Scalar { scalar: .String } | .Scalar { scalar: .Bytes } =>
+            return read_value(r, data, f, schema, typ, depth)?
+        .Enum { name } => {
+            let numbers: Vec<i32> = []
+            r.read_repeated_enum_i32(data, f, mut numbers)?
+            let choices = enum_values(schema, name)
+            for number in numbers {
+                let text = "$number"
+                for e in choices {
+                    if e.number == number { text = std.json.encode(e.name); break }
+                }
+                out.push(move text)
+            }
+        }
+        .Scalar { scalar: .Int32 } => {
+            let xs: Vec<i32> = []
+            r.read_repeated_int32(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode(x)) }
+        }
+        .Scalar { scalar: .Int64 } => {
+            let xs: Vec<i64> = []
+            r.read_repeated_int64(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode("$x")) }
+        }
+        .Scalar { scalar: .Uint32 } => {
+            let xs: Vec<u32> = []
+            r.read_repeated_uint32(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode(x)) }
+        }
+        .Scalar { scalar: .Uint64 } => {
+            let xs: Vec<u64> = []
+            r.read_repeated_uint64(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode("$x")) }
+        }
+        .Scalar { scalar: .Sint32 } => {
+            let xs: Vec<i32> = []
+            r.read_repeated_sint32(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode(x)) }
+        }
+        .Scalar { scalar: .Sint64 } => {
+            let xs: Vec<i64> = []
+            r.read_repeated_sint64(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode("$x")) }
+        }
+        .Scalar { scalar: .Fixed32 } => {
+            let xs: Vec<u32> = []
+            r.read_repeated_fixed32(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode(x)) }
+        }
+        .Scalar { scalar: .Fixed64 } => {
+            let xs: Vec<u64> = []
+            r.read_repeated_fixed64(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode("$x")) }
+        }
+        .Scalar { scalar: .Sfixed32 } => {
+            let xs: Vec<i32> = []
+            r.read_repeated_sfixed32(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode(x)) }
+        }
+        .Scalar { scalar: .Sfixed64 } => {
+            let xs: Vec<i64> = []
+            r.read_repeated_sfixed64(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode("$x")) }
+        }
+        .Scalar { scalar: .Bool } => {
+            let xs: Vec<bool> = []
+            r.read_repeated_bool(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode(x)) }
+        }
+        .Scalar { scalar: .Float } => {
+            let xs: Vec<f32> = []
+            r.read_repeated_float(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode(x.to_f64())) }
+        }
+        .Scalar { scalar: .Double } => {
+            let xs: Vec<f64> = []
+            r.read_repeated_double(data, f, mut xs)?
+            for x in xs { out.push(std.json.encode(x)) }
+        }
+    }
+    std.text.join(out, ",")
+}

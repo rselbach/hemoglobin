@@ -1,0 +1,297 @@
+namespace hemoglobin
+
+@derive(Copy, Eq)
+priv enum Panel { Body, Params, Headers, Auth, Schema, Save }
+@derive(Copy, Eq)
+priv enum Output { Body, Headers, Trailers }
+@derive(Copy, Eq)
+priv enum Picker { Method, Environment }
+@derive(Copy, Eq)
+priv enum Menu { None, Dropdown(Picker,u64), New, Delete }
+
+priv enum Msg {
+    Select(u64)
+    Close(u64)
+    OpenHistory(u64)
+    New(str)
+    Method(str)
+    Url(str)
+    Rpc(str)
+    Schema(str)
+    Query(str)
+    Search(str)
+    Folder(str)
+    Title(str)
+    Environment(u64)
+    NewEnvironment
+    EnvironmentName(str)
+    BaseUrl(str)
+    SaveEnvironment
+    DeleteEnvironment
+    Group(str)
+    Pick(Menu)
+    Panel(Panel)
+    Output(Output)
+    Input(ui.InputEvent)
+    ToggleSidebar
+    History(bool)
+    Format
+    Copy(bool)
+    Compact
+    Send
+    Save
+    Delete
+    Quit
+}
+
+priv struct Tab {
+    request: Request
+    reply: Reply = Reply {}
+    token: str = ""
+    modified: bool = false
+    visible: bool = true
+}
+
+priv struct State {
+    tabs: Vec<Tab> = []
+    at: u64 = 0
+    recent: Vec<Request> = []
+    history: bool = false
+    folded: Set<str> = Set.new()
+    sidebar: bool = true
+    search: str = ""
+    env: Environments = default_environments()
+    env_form: EnvironmentForm = EnvironmentForm {}
+    pending_env: Option<Environments> = .None
+    art: Art = Art {}
+    panel: Panel = .Body
+    output: Output = .Body
+    compact: bool = false
+    menu: Menu = .None
+    edit: Editor = Editor {}
+    notice: str = ""
+    running: bool = false
+    abort: bool = false
+    persist: bool = false
+    quit: bool = false
+}
+
+priv fn State.reset_editor(mut s: State) {
+    let q = s.tabs[s.at].request
+    s.edit = match s.panel {
+        .Headers => editor(q.headers)
+        .Auth => editor(s.tabs[s.at].token)
+        .Body => editor(q.body)
+        _ => Editor {}
+    }
+}
+
+priv fn sync_editor(mut s: State) {
+    let text = s.edit.doc.text()
+    match s.panel {
+        .Headers => if text != s.tabs[s.at].request.headers {
+            s.tabs[s.at].request.headers = text.to_owned()
+            s.tabs[s.at].modified = true
+        }
+        .Body => if text != s.tabs[s.at].request.body {
+            s.tabs[s.at].request.body = text.to_owned()
+            s.tabs[s.at].modified = true
+        }
+        .Auth => s.tabs[s.at].token = text.trim()
+        _ => ()
+    }
+}
+
+priv fn State.select(mut s: State, i: u64) {
+    s.at = i
+    s.tabs[i].visible = true
+    s.panel = .Body
+    s.output = .Body
+    s.compact = false
+    s.search = ""
+    s.menu = .None
+    s.reset_editor()
+}
+
+priv fn State.add(mut s: State, move q: Request) {
+    s.tabs.push(Tab { request: move q, modified: true })
+    let index = s.tabs.len()-1
+    s.select(index)
+}
+
+priv fn new_state(requests: Vec<Request>) -> State {
+    let s = State {}
+    for request in requests { s.tabs.push(Tab { request: request.clone() }) }
+    if s.tabs.is_empty() { s.add(Request {}) }
+    let i: u64 = if s.tabs.len()>1 && s.tabs[1].request.name == "Create student" { 1 } else { 0 }
+    s.select(i)
+    s
+}
+
+priv fn query(url: str) -> str {
+    let sep = url.find("?") ?? url.len()
+    if sep >= url.len() { return "" }
+    let end = url.find_from("#", sep) ?? url.len()
+    url[sep+1..end].clone()
+}
+
+priv fn change_query(url: str, value: str) -> str {
+    let end = url.find("#") ?? url.len()
+    let base = std.num.min(url.find("?") ?? end, end)
+    let suffix = if value.is_empty() { "" } else { "?$value" }
+    "${url[0..base]}$suffix${url[end..url.len()]}"
+}
+
+priv fn resolved(s: State) -> Request {
+    let tab = s.tabs[s.at]
+    let base = s.env.items[s.env.active].base
+    let q = tab.request.clone()
+    q.url = q.url.replace("{{base}}", base)
+    if !tab.token.is_empty() { q.headers.push("\nAuthorization: Bearer ${tab.token}") }
+    q
+}
+
+priv fn update(mut s: State, move msg: Msg, mut _cmd: ui.Cmds<Msg>) {
+    let i = s.at
+    let menu = s.menu
+    s.menu = .None
+    // Navigating or dismissing the dropdown must leave the underlying layout intact.
+    if msg is .Method(method) && method == s.tabs[i].request.method { return }
+    if !(msg is .Pick(.Dropdown(_,_)) || menu is .Dropdown(_,_)) { s.notice = "" }
+    if msg is .Environment(_) | .NewEnvironment | .EnvironmentName(_) | .BaseUrl(_) | .SaveEnvironment | .DeleteEnvironment {
+        s.menu = .Dropdown(.Environment,s.env.active)
+        s.env_form.error = ""
+    }
+    match move msg {
+        .Quit => { s.quit = true; s.abort = true }
+        .Send => {
+            if s.running { s.abort = true; return }
+            if s.tabs[i].request.url.trim().is_empty() { s.notice = "Enter an endpoint first."; return }
+            s.running = true
+            s.abort = false
+            s.output = .Body
+            s.tabs[i].reply = Reply { status: "Sending…" }
+        }
+        .Select(n) => s.select(n)
+        .Close(n) => {
+            s.tabs[n].visible = false
+            if n == i {
+                for j in 0..s.tabs.len() {
+                    if s.tabs[j].visible { s.select(j); return }
+                }
+                s.tabs[i].visible = true
+            }
+        }
+        .OpenHistory(n) => { let q = s.recent[n].clone(); s.add(move q) }
+        .New(method) => {
+            let rpc = method == "gRPC"
+            s.add(Request { method: move method, body: if rpc { "{}" } else { "" } })
+        }
+        .Method(method) => { s.tabs[i].request.method = move method; s.tabs[i].modified = true; s.select(i) }
+        .Url(url) => { s.tabs[i].request.url = move url; s.tabs[i].modified = true }
+        .Rpc(rpc) => { s.tabs[i].request.rpc = move rpc; s.tabs[i].modified = true }
+        .Schema(path) => { s.tabs[i].request.schema = move path; s.tabs[i].modified = true }
+        .Query(value) => {
+            let url = change_query(s.tabs[i].request.url, value)
+            s.tabs[i].request.url = move url
+            s.tabs[i].modified = true
+        }
+        .Title(name) => { s.tabs[i].request.name = move name; s.tabs[i].modified = true }
+        .Folder(group) => { s.tabs[i].request.folder = move group; s.tabs[i].modified = true }
+        .Save => {
+            if s.tabs[i].request.name.trim().is_empty() { s.notice = "Name this request first."; return }
+            s.persist = true
+        }
+        .Delete => {
+            if s.running { s.notice = "Cancel the request before deleting."; return }
+            let _ = s.tabs.remove(i) ?? return
+            if s.tabs.is_empty() { s.add(Request {}) } else { s.select(0) }
+            s.persist = true
+        }
+        .Environment(index) => {
+            if index == s.env.active { s.menu = .None; return }
+            s.pending_env = .Some(Environments { active: index, items: s.env.items.clone() })
+        }
+        .NewEnvironment => s.env_form = EnvironmentForm { mode: .Create }
+        .EnvironmentName(name) => s.env_form.name = move name
+        .BaseUrl(url) => s.env_form.base = move url
+        .SaveEnvironment => submit_environment(mut s)
+        .DeleteEnvironment => {
+            if s.env.items.len() <= 1 { return }
+            if s.env_form.mode != .ConfirmDelete { s.env_form.mode = .ConfirmDelete; return }
+            let next = s.env.clone()
+            let _ = next.items.remove(next.active) ?? return
+            next.active = 0
+            s.pending_env = .Some(move next)
+        }
+        .Search(text) => { s.search = move text; s.sidebar = true }
+        .History(show) => s.history = show
+        .Group(name) => if !s.folded.remove(name) { let _ = s.folded.insert(move name) }
+        .Pick(next) => if menu != next {
+            if next is .Dropdown(.Environment,_) && !(menu is .Dropdown(.Environment,_)) {
+                edit_environment(mut s)
+            }
+            s.menu = next
+        }
+        .ToggleSidebar => s.sidebar = !s.sidebar
+        .Panel(p) => { s.panel = p; s.reset_editor() }
+        .Output(p) => s.output = p
+        .Input(ev) => {
+            if s.panel == .Auth {
+                if (ev.mods.cmd || ev.mods.ctrl) && ev.kind is .Key { key: .Char { ch }, .. } && (ch == 'c' || ch == 'x') { return }
+                if ev.kind is .Key { key: .Enter, .. } { return }
+            }
+            input_event(mut s.edit, move ev)
+            sync_editor(mut s)
+        }
+        .Format => {
+            let text = std.json.format_pretty(s.edit.doc.text()) ?? { s.notice = "Invalid JSON"; return }
+            s.edit.sel = ui.doc.Selection { caret: s.edit.doc.len() }
+            insert_text(mut s.edit, text)
+            sync_editor(mut s)
+        }
+        .Compact => s.compact = !s.compact
+        .Copy(response) => {
+            s.edit.clip = .Write(if response { output_text(s) } else { s.edit.doc.to_str() })
+        }
+    }
+}
+
+priv fn output_text(s: State) -> str {
+    let reply = s.tabs[s.at].reply
+    match s.output {
+        .Headers => reply.headers.clone()
+        .Trailers => reply.trailers.clone()
+        .Body => if s.compact || reply.body.len() > 262144 { reply.body.clone() }
+            else { std.json.format_pretty(reply.body) ?? reply.body.clone() }
+    }
+}
+
+test "changing query keeps fragment and preserves encoded values" {
+    assert change_query("https://gcc.example/a?year=1#id", "value=a%2Bb") == "https://gcc.example/a?value=a%2Bb#id"
+    assert query("https://gcc.example/a?year=1#id") == "year=1"
+}
+
+test "drafts survive tab switches and Bearer tokens stay out of the stored request" {
+    let s = new_state(starters())
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .New("POST"), mut cmds)
+    update(mut s, .Url("{{base}}/courses"), mut cmds)
+    insert_text(mut s.edit, r#"{"course":"Spanish 101"}"#)
+    sync_editor(mut s)
+    update(mut s, .Panel(.Auth), mut cmds)
+    insert_text(mut s.edit,"greendale")
+    sync_editor(mut s)
+    let last = s.at
+    update(mut s, .Select(0), mut cmds)
+    update(mut s, .Select(last), mut cmds)
+    assert s.edit.doc.text().contains("Spanish 101")
+    let q = resolved(s)
+    assert q.headers.contains("Bearer greendale")
+    assert q.url == "http://localhost:8080/courses"
+    assert s.tabs[last].request.headers.is_empty()
+    update(mut s,.Send,mut cmds)
+    assert s.running && !s.abort
+    update(mut s,.Send,mut cmds)
+    assert s.abort
+}

@@ -1,0 +1,96 @@
+namespace hemoglobin
+
+// Rasterize the Heme cells once per window. All coordinates are in artwork
+// space, independent of the backing scale and of the native window size.
+@derive(Copy)
+priv struct Cell {
+    x: f32, y: f32, radius: f32, slope: f32, shade: f32 = 1.0
+}
+
+priv fn channel(x: f32) -> u8 {
+    std.num.clamp(x, 0.0, 255.0).to_u8()
+}
+
+priv fn paint_cell(mut pixels: Vec<u8>, w: u64, h: u64, cell: Cell) {
+    let c = std.f32.cos(cell.slope)
+    let s = std.f32.sin(cell.slope)
+    let radius = cell.radius
+    let top = std.num.max(0.0, cell.y - radius - 2.0).to_u64()
+    let bottom = std.num.min(h.to_f32(), cell.y + radius + 2.0).to_u64()
+    let left = std.num.max(0.0, cell.x - radius - 2.0).to_u64()
+    let right = std.num.min(w.to_f32(), cell.x + radius + 2.0).to_u64()
+    for y in top..bottom {
+        for x in left..right {
+            let dx = (x.to_f32() - cell.x) / radius
+            let dy = (y.to_f32() - cell.y) / radius
+            let u = dx*c + dy*s
+            let v = (dy*c - dx*s)*1.55
+            let d = std.f32.sqrt(u*u + v*v)
+            if d >= 1.0 { continue }
+            let lip = std.f32.sqrt(u*u + (v+0.11)*(v+0.11))
+            let ring = std.num.max(0.0, 1.0 - (lip-0.68)*(lip-0.68)*3.0)
+            let shine = std.num.max(0.0, 1.0 - (lip-0.86)*(lip-0.86)*180.0) * std.num.max(0.0, -v-u*0.5)
+            let light = std.num.max(0.10, 1.0 - 0.68*v - 0.26*u)
+            let r = cell.shade * (67.0 + ring*153.0*light + shine*104.0)
+            let g = cell.shade * (ring*21.0*light + shine*115.0)
+            let b = 12.0 + cell.shade * (ring*23.0*light + shine*99.0)
+            let a = std.num.min(1.0, (1.0-d)*radius*0.63)
+            let i = (y*w+x)*4
+            pixels[i] = channel(a*r + (1.0-a)*pixels[i].to_f32())
+            pixels[i+1] = channel(a*g + (1.0-a)*pixels[i+1].to_f32())
+            pixels[i+2] = channel(a*b + (1.0-a)*pixels[i+2].to_f32())
+            pixels[i+3] = 255
+        }
+    }
+}
+
+priv fn artwork(mut window: ui.Window, w: u64, h: u64, cells: Vec<Cell>, clear: bool = false)
+    -> ui.ImageId needs { ui.WindowHost } {
+    let pixels = Vec.filled<u8>(w*h*4, 0)
+    if !clear {
+        for x in 0..w {
+            let t = 2.0*x.to_f32()/w.to_f32() - 1.0
+            let red = channel(133.0 - 102.0*t*t)
+            for y in 0..h {
+                let offset = (y*w+x)*4
+                pixels[offset] = red
+                pixels[offset+1] = 7
+                pixels[offset+2] = 25
+                pixels[offset+3] = 255
+            }
+        }
+    }
+    for cell in cells { paint_cell(mut pixels, w, h, cell) }
+    window.upload_image(pixels.view_of(), w, h)
+}
+
+@derive(Copy)
+priv struct Art {
+    banner: ui.ImageId = ui.ImageId.none()
+    mark: ui.ImageId = ui.ImageId.none()
+    side: ui.ImageId = ui.ImageId.none()
+}
+
+priv fn upload(mut window: ui.Window) -> Art needs { ui.WindowHost } {
+    Art {
+        banner: artwork(mut window, 2400, 216, [
+            Cell { x: 407.0, y: 216.0, radius: 102.0, slope: 0.50, shade: 0.46 }
+            Cell { x: 605.0, y: -31.0, radius: 135.0, slope: 0.42 }
+            Cell { x: 752.0, y: 213.0, radius: 175.0, slope: -0.52 }
+            Cell { x: 905.0, y: 19.0, radius: 39.0, slope: 0.86 }
+            Cell { x: 1275.0, y: 197.0, radius: 167.0, slope: -0.31, shade: 0.69 }
+            Cell { x: 1422.0, y: 6.0, radius: 70.0, slope: -0.27 }
+            Cell { x: 1912.0, y: 37.0, radius: 80.0, slope: -0.85, shade: 0.55 }
+            Cell { x: 1715.0, y: 42.0, radius: 208.0, slope: 0.48 }
+            Cell { x: 1930.0, y: 212.0, radius: 68.0, slope: -0.43 }
+            Cell { x: 2224.0, y: 188.0, radius: 146.0, slope: 0.32, shade: 0.45 }
+        ])
+        mark: artwork(mut window, 96, 96, [Cell { x: 48.0, y: 48.0, radius: 47.0, slope: -0.66 }], true)
+        side: artwork(mut window, 500, 240, [
+            Cell { x: 139.0, y: 106.0, radius: 51.0, slope: -0.7, shade: 0.7 }
+            Cell { x: 370.0, y: 83.0, radius: 97.0, slope: 0.48 }
+            Cell { x: 62.0, y: 297.0, radius: 198.0, slope: -0.49 }
+            Cell { x: 365.0, y: 282.0, radius: 129.0, slope: -0.53, shade: 0.71 }
+        ], true)
+    }
+}

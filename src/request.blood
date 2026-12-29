@@ -1,0 +1,161 @@
+namespace hemoglobin
+
+@derive(std.Json)
+priv struct Request {
+    name: str = "Untitled"
+    folder: str = "Requests"
+    method: str = "GET"
+    url: str = ""
+    body: str = ""
+    headers: str = ""
+    rpc: str = ""
+    schema: str = ""
+}
+
+priv struct Reply {
+    status: str = ""
+    ok: bool = false
+    body: str = ""
+    headers: str = ""
+    trailers: str = ""
+    size: u64 = 0
+    ms: u64 = 0
+}
+
+priv struct Problem { message: str }
+
+priv fn starters() -> Vec<Request> {
+    let api = "{{base}}/v1/students"
+    [
+        Request { name: "List students", folder: "Students", url: "$api?limit=3" }
+        Request { name: "Create student", folder: "Students", method: "POST", url: api.clone()
+            headers: "Accept: application/json\nContent-Type: application/json"
+            body: r#"{
+  "first_name": "Troy",
+  "last_name": "Barnes",
+  "email": "troy@gcc.example",
+  "year": 2,
+  "active": true,
+  "courses": [
+    "Spanish 101",
+    "Pottery 101"
+  ]
+}"# }
+        Request { name: "Check health", folder: "Health", method: "gRPC", url: "localhost:50051"
+            rpc: "grpc.health.v1.Health/Check", body: r#"{"service": ""}"# }
+    ]
+}
+
+priv fn headers(text: str) -> Vec<(str, str)> fails { Problem } {
+    let fields: Vec<(str, str)> = []
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let sep = line.find(":") ?? line.len()
+        if sep == line.len() || line[0..sep].trim().is_empty() {
+            fail Problem { message: "Use one Name: value header per line." }
+        }
+        fields.push((line[0..sep].trim(), line[sep+1..line.len()].trim()))
+    }
+    fields
+}
+
+priv fn safe_headers(text: str) -> str {
+    let safe: Vec<str> = []
+    for line in text.lines() {
+        let sep = line.find(":") ?? line.len()
+        match std.text.ascii_lower_str(line[0..sep].trim()) {
+            "authorization" | "proxy-authorization" | "cookie" | "x-api-key" => ()
+            _ => safe.push(line.clone())
+        }
+    }
+    std.text.join(safe, "\n")
+}
+
+priv fn store_path() -> str needs { std.sys.Env } {
+    let .Some(base) = std.sys.config_dir() else { return "" }
+    std.path.join(base, "hemoglobin")
+}
+
+priv fn load_requests(dir: str) -> Vec<Request> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.path.join(dir, "requests.json")
+    if dir.is_empty() || !std.sys.Fs.exists(path)? { return starters() }
+    std.json.decode<Vec<Request>>(std.sys.Fs.read_text(path)?)?
+}
+
+priv fn save_requests(dir: str, requests: Vec<Request>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved = requests.clone()
+    for i in 0..saved.len() {
+        let clean = safe_headers(saved[i].headers)
+        saved[i].headers = move clean
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(std.path.join(dir, "requests.json"), std.json.encode(saved))?
+}
+
+priv fn http_method(name: str) -> http.Method fails { Problem } {
+    match name {
+        "GET" => .Get
+        "POST" => .Post
+        "PUT" => .Put
+        "DELETE" => .Delete
+        "PATCH" => .Patch
+        "HEAD" => .Head
+        "OPTIONS" => .Options
+        _ => fail Problem { message: "Choose an HTTP method." }
+    }
+}
+
+priv fn status_name(code: u16) -> str {
+    match code {
+        200 => "200 OK"
+        201 => "201 Created"
+        202 => "202 Accepted"
+        204 => "204 No Content"
+        400 => "400 Bad Request"
+        401 => "401 Unauthorized"
+        403 => "403 Forbidden"
+        404 => "404 Not Found"
+        500 => "500 Server Error"
+        _ => "HTTP $code"
+    }
+}
+
+priv fn rest(q: Request) -> Reply needs { http.Client } fails { Problem, http.InvalidHeader } {
+    let request = http.ClientRequest.new(http_method(q.method)?, q.url.trim())
+    request.max_response_bytes = 8388608
+    for (name, value) in headers(q.headers)? {
+        match std.text.ascii_lower_str(name) {
+            "content-length" | "transfer-encoding" => fail Problem { message: "Remove manual Content-Length or Transfer-Encoding." }
+            _ => request.headers.append(name, value)?
+        }
+    }
+    if !q.body.is_empty() {
+        if !request.headers.contains("content-type") && (try std.json.Value.parse(q.body)).is_ok() {
+            request.headers.append("Content-Type", "application/json")?
+        }
+        request.body = .Bytes { data: std.bytes.of_str(q.body) }
+    }
+    let res = match try http.Client.execute(request) {
+        .Ok(response) => move response
+        .Err(err) => fail Problem { message: err.describe() }
+    }
+    let metadata = ""
+    for pair in res.headers.entries() {
+        let value = std.text.from_utf8(pair.value) ?? "[binary]"
+        metadata.push("${pair.name}: $value\n")
+    }
+    let text = std.text.from_utf8(res.body) ?? "Base64\n${std.enc.base64_str(res.body, .Standard)}"
+    Reply { status: status_name(res.status), ok: res.is_ok(), headers: move metadata, body: move text, size: res.body.len() }
+}
+
+test "persisted collections omit session credentials" {
+    provide { std.sys.MemFs } {
+        let rows = starters()
+        rows[0].headers = "Authorization: Bearer greendale\nCookie: sample\nX-Campus: Greendale"
+        save_requests("home", rows)?
+        let restored = load_requests("home")?
+        assert restored[0].headers == "X-Campus: Greendale"
+        assert restored[1].body == rows[1].body
+        assert rows[0].headers.contains("Bearer")
+    }
+}

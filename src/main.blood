@@ -1,0 +1,121 @@
+namespace hemoglobin
+
+priv fn flush_clipboard(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
+    let op = std.mem.replace(mut s.edit.clip, Clip.None)
+    match move op {
+        .None => ()
+        .Write(value) => if !win.clipboard_write(value) { s.notice = "Clipboard unavailable" }
+        .Paste => if win.clipboard_read() is .Some(text) {
+            insert_text(mut s.edit, text)
+            sync_editor(mut s)
+        }
+    }
+}
+
+priv fn persist(mut s: State, path: str) needs { std.sys.Fs } {
+    s.persist = false
+    if path.is_empty() { s.notice = "No writable collection location."; return }
+    let requests: Vec<Request> = []
+    for tab in s.tabs { requests.push(tab.request.clone()) }
+    try { save_requests(path,requests)? } catch {
+        std.sys.IoError { .. } => { s.notice = "Could not save the collection."; return }
+    }
+    for i in 0..s.tabs.len() { s.tabs[i].modified = false }
+    s.notice = "Collection saved"
+}
+
+priv fn flush_frames(mut s: State, target: u64, messages: std.sync.Channel<str>) -> bool {
+    let changed = false
+    while messages.try_recv() is .Ok(text) {
+        changed = true
+        s.tabs[target].reply.status = "Streaming"
+        s.tabs[target].reply.ok = true
+        s.tabs[target].reply.body.push(std.json.format_pretty(text) ?? text)
+        s.tabs[target].reply.body.push("\n\n")
+    }
+    changed
+}
+
+priv fn tick(mut runner: ui.app.Runner<Window, Msg>, mut s: State, path: str)
+    needs { std.sys.Fs, ui.WindowHost } {
+    let live = runner.next(mut s,windows,draw,update)
+    if s.pending_env is .Some(_) { persist_environments(mut s,path); runner.invalidate_all() }
+    if !live { s.quit = true; s.abort = true; return }
+    if s.persist { persist(mut s,path); runner.invalidate_all() }
+    if !(s.edit.clip is .None) {
+        let _ = runner.with_window(.Main) { mut win => flush_clipboard(mut s,mut win) }
+        runner.invalidate_all()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+        let path = store_path()
+        let requests = try { load_requests(path)? } catch {
+            _ => { std.sys.Stdio.eprintln("Cannot read $path/requests.json. The collection was left untouched."); return 1 }
+        }
+        let s = new_state(requests)
+        s.env = try { load_environments(path)? } catch {
+            _ => { std.sys.Stdio.eprintln("Cannot read $path/environments.json. Saved environments were left untouched."); return 1 }
+        }
+        let runner = ui.app.Runner.open<Window, Msg>()
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        if !runner.next(mut s, windows, draw, update) || runner.open_error_count() != 0 { return 2 }
+        let _ = runner.with_window(.Main) { mut win => s.art = upload(mut win) }
+        runner.invalidate_all()
+        while !s.quit {
+            runner.set_idle_wait_ms(100)
+            tick(mut runner,mut s,path)
+            if !s.running || s.quit { continue }
+            let at = s.at
+            let call = resolved(s)
+            let snapshot = call.clone()
+            snapshot.headers = safe_headers(snapshot.headers)
+            s.recent.insert(0,move snapshot) ?? ()
+            if s.recent.len()>50 { let _ = s.recent.pop() ?? Request {} }
+            let messages = std.sync.Channel.new<str>(0)
+            defer messages.release()
+            runner.set_idle_wait_ms(20)
+            scope {
+                let work = fork { execute(call,messages) }
+                while !work.is_finished() && !s.abort {
+                    tick(mut runner,mut s,path)
+                    if flush_frames(mut s,at,messages) { runner.invalidate_all() }
+                }
+                let _ = flush_frames(mut s,at,messages)
+                let reply = if s.abort {
+                    work.cancel()
+                    Reply { status: "Cancelled" }
+                } else { work.join_ok() }
+                if !s.tabs[at].reply.body.is_empty() {
+                    let streamed = s.tabs[at].reply.body.clone()
+                    reply.body = "$streamed${reply.body}"
+                }
+                s.tabs[at].reply = move reply
+            }
+            s.running = false
+            runner.invalidate_all()
+        }
+        0u8
+    }
+}
+
+test "native Heme window renders all request modes and applies updates" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let runner = ui.app.Runner.open_headless<Window, Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let s = new_state(starters())
+        let c = ui.Cmds.new<Msg>()
+        assert runner.next(mut s,windows,draw,update)
+        let _ = runner.with_window(.Main) { mut win => s.art = upload(mut win) }
+        for p in [Panel.Body, Panel.Params, Panel.Headers, Panel.Auth, Panel.Save, Panel.Schema] {
+            if p == .Schema { update(mut s,.Select(2),mut c) }
+            update(mut s,.Panel(p),mut c)
+            runner.invalidate_all()
+            assert runner.next(mut s,windows,draw,update)
+        }
+        assert runner.open_error_count() == 0
+    }
+}

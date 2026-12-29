@@ -1,0 +1,124 @@
+namespace hemoglobin
+
+priv enum Clip { None, Write(str), Paste }
+
+priv struct Editor {
+    doc: ui.doc.Document = ui.doc.Document.new("", ui.doc.HistoryLimit {})
+    sel: ui.doc.Selection = ui.doc.Selection {}
+    focused: bool = false
+    clip: Clip = .None
+}
+
+priv fn editor(text: str) -> Editor {
+    Editor { doc: ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit {}) }
+}
+
+priv fn Editor.seek(mut e: Editor, at: u64, extend: bool) {
+    e.sel.caret = e.doc.text().floor_char_boundary(std.num.min(at, e.doc.len()))
+    if !extend { e.sel.anchor = e.sel.caret }
+}
+
+priv fn Editor.edit(mut e: Editor, move op: ui.doc.Edit) {
+    let rev = e.doc.rev()
+    if e.doc.apply(rev, op) is .Some(change) {
+        e.seek(change.at + change.inserted_len, false)
+    }
+}
+
+priv fn insert_text(mut e: Editor, text: str) {
+    e.edit(.Replace { selection: e.sel, text: text.replace("\r\n", "\n").replace("\r", "\n") })
+}
+
+priv fn line_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && text.byte(i-1) != '\n' { i -= 1 }
+    i
+}
+
+priv fn line_end(text: str, at: u64) -> u64 {
+    text.find_from("\n", at) ?? text.len()
+}
+
+priv fn point_in_text(text: str, x: f32, y: f32) -> u64 {
+    let row = std.num.max(0.0, y/24.0).to_u64()
+    let col = std.num.max(0.0, (x-48.0)/8.4+0.5).to_u64()
+    let at: u64 = 0
+    for _ in 0..row {
+        let end = line_end(text, at)
+        if end >= text.len() { return text.len() }
+        at = end + 1
+    }
+    for _ in 0..col {
+        if at >= text.len() || text.byte(at) == '\n' { break }
+        at = std.text.next_grapheme(text, at)
+    }
+    at
+}
+
+priv fn input_event(mut e: Editor, move ev: ui.InputEvent) {
+    let mod = ev.mods.cmd || ev.mods.ctrl
+    let shift = ev.mods.shift
+    let pos = e.sel.caret
+    match move ev.kind {
+        .Down { .. } => {
+            e.focused = true
+            let at = point_in_text(e.doc.text(), ev.x-ev.rect.x, ev.y-ev.rect.y)
+            e.seek(at, shift)
+        }
+        .Focus => e.focused = true
+        .Blur => e.focused = false
+        .Text { text } => if !mod { insert_text(mut e, text) }
+        .Key { key, .. } => match key {
+            .Char { ch } if mod => match ch {
+                'a' => e.sel = ui.doc.Selection { anchor: 0, caret: e.doc.len() }
+                'c' | 'x' => {
+                    e.clip = .Write(e.doc.text()[e.sel.start()..e.sel.end()].clone())
+                    if ch == 'x' && !e.sel.is_empty() { insert_text(mut e, "") }
+                }
+                'v' => e.clip = .Paste
+                'z' => e.edit(if shift { .Redo } else { .Undo })
+                _ => ()
+            }
+            .Enter => insert_text(mut e, "\n")
+            .Tab => insert_text(mut e, "  ")
+            .Home => { let a = line_start(e.doc.text(), pos); e.seek(a, shift) }
+            .End => { let b = line_end(e.doc.text(), pos); e.seek(b, shift) }
+            .Up | .Down => {
+                let text = e.doc.text()
+                let a = line_start(text, pos)
+                let b = line_end(text, pos)
+                let to = if key is .Up {
+                    if a == 0 { 0u64 } else { std.num.min(a-1, line_start(text,a-1)+(pos-a)) }
+                } else {
+                    if b == text.len() { b } else { std.num.min(line_end(text,b+1), b+1+(pos-a)) }
+                }
+                e.seek(to, shift)
+            }
+            .Left | .Right | .Backspace | .Delete => {
+                let text = e.doc.text()
+                let back = key is .Left || key is .Backspace
+                let next = if back {
+                    if pos == 0 { pos } else if mod { line_start(text,pos) } else { std.text.prev_grapheme(text,pos) }
+                } else {
+                    if pos == text.len() { pos } else if mod { line_end(text,pos) } else { std.text.next_grapheme(text,pos) }
+                }
+                if key is .Backspace || key is .Delete {
+                    if e.sel.is_empty() { e.seek(next, true) }
+                    if !e.sel.is_empty() { insert_text(mut e, "") }
+                } else { e.seek(next, shift) }
+            }
+            _ => ()
+        }
+        _ => ()
+    }
+}
+
+test "editor keeps grapheme boundaries through selection and undo" {
+    let e = editor("Troy\n🎓")
+    e.seek(e.doc.len(), false)
+    e.seek(5, true)
+    insert_text(mut e, "Abed")
+    assert e.doc.text() == "Troy\nAbed"
+    e.edit(.Undo)
+    assert e.doc.text() == "Troy\n🎓"
+}

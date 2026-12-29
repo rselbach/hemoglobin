@@ -1,0 +1,188 @@
+namespace hemoglobin
+
+priv fn resolve(result: proto.gen.SchemaResult) -> proto.gen.Schema fails { Problem } {
+    if result.schema is .Some(s) { return s.clone() }
+    if !result.diagnostics.is_empty() { fail Problem { message: result.diagnostics[0].message.clone() } }
+    fail Problem { message: "Unable to read protobuf schema." }
+}
+
+priv fn local_schema(path: str) -> proto.gen.Schema needs { std.sys.Fs }
+    fails { Problem, std.sys.IoError, std.Malformed, std.NotFound } {
+    let root = std.path.parent(path) ?? "."
+    let pending: Vec<str> = [std.path.file_name(path)?]
+    let sources: Vec<proto.gen.SourceFile> = []
+    let seen = Set.new<str>()
+    while !pending.is_empty() {
+        let name = pending.pop()?
+        if !seen.insert(name.clone()) { continue }
+        if name.starts_with("/") || name.contains("..") || name.contains(":") || name.contains("\\") {
+            fail Problem { message: "Use imports relative to the .proto folder." }
+        }
+        let source = std.sys.Fs.read_text(std.path.join(root, name))?
+        if proto.gen.parse_proto(name, source).raw is .Some(raw) {
+            for dep in raw.imports { pending.push(dep.path.clone()) }
+        }
+        sources.push(proto.gen.SourceFile { path: move name, source: move source })
+    }
+    resolve(proto.gen.build_schema_grpc(move sources))?
+}
+
+// FileContainingSymbol (4) returns FileDescriptorResponse (4). Its repeated
+// file_descriptor_proto (1) has precisely the FileDescriptorSet wire layout.
+priv fn reflect(mut ch: grpc.Channel, version: str, service: str, options: grpc.CallOptions)
+    -> proto.gen.Schema needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { grpc.Status, Problem, proto.Error } {
+    let path = "/grpc.reflection.$version.ServerReflection/ServerReflectionInfo"
+    let (tx, rx) = ch.bidi_stream(path, options.clone())?
+    defer ch.release(rx)
+    let w = proto.Writer.new()
+    w.string(4, service)
+    ch.send_last(tx, w.finish())?
+    let .Some(reply) = ch.recv(rx)? else { fail Problem { message: "Empty reflection response." } }
+    let r = proto.Reader.new(reply, proto.Options {})?
+    while r.next(reply)? is .Some(f) {
+        if f.number() == 4 {
+            return resolve(proto.gen.build_schema_from_descriptor_grpc(r.bytes_view(reply, f)?))?
+        }
+    }
+    fail Problem { message: "Reflection could not find $service. Check the service name or enter a .proto path." }
+}
+
+priv fn metadata_text(fields: Vec<http.H2Field>) -> str {
+    let out = ""
+    for f in fields {
+        let key = std.text.from_utf8(f.name) ?? continue
+        if key.starts_with(":") || key == "content-type" || key.starts_with("grpc-") { continue }
+        out.push("$key: ${std.text.from_utf8(f.value) ?? "[binary]"}\n")
+    }
+    out
+}
+
+priv fn invoke_rpc(q: Request, frames: std.sync.Channel<str>) -> Reply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { Problem, grpc.Status, proto.Error, std.json.Bad, http.BadUrl, tls.Error, std.sys.IoError,
+            std.Malformed, std.NotFound, std.Overflow } {
+    let addr = q.url.trim()
+    let url = http.parse_url(if addr.contains("://") { addr.clone() } else { "http://$addr" })?
+    let config = match url.scheme {
+        .Http => grpc.ChannelConfig.cleartext_url(move url)?
+        .Https => grpc.ChannelConfig.tls_url(move url, tls.TrustStore.system()?)?
+    }
+    let parts = q.rpc.trim().split("/")
+    if parts.len() < 2 || parts.len() > 3 || (parts.len() == 3 && !parts[0].is_empty()) {
+        fail Problem { message: "Enter a method such as grpc.health.v1.Health/Check." }
+    }
+    let service = parts[parts.len()-2]
+    let method = parts[parts.len()-1]
+    let path = "/$service/$method"
+    let opts = grpc.CallOptions {}
+    for (name, value) in headers(q.headers)? {
+        opts.metadata.append(std.text.ascii_lower_str(name), value)?
+    }
+    let ch = grpc.Channel.open(config.with_private_ips().with_default_timeout_ms(30000))?
+    defer ch.close()
+    let schema = if q.schema.trim().is_empty() {
+        try { reflect(mut ch, "v1", service, opts)? } catch {
+            grpc.Status { code: .Unimplemented, .. } => reflect(mut ch, "v1alpha", service, opts)?
+            _ => ?
+        }
+    } else { local_schema(q.schema.trim())? }
+    for file in schema.files {
+        for svc in file.services {
+            if svc.full_name != service && svc.full_name != ".$service" { continue }
+            for rpc in svc.methods {
+                if rpc.name != method { continue }
+                let json = std.json.Value.parse(if q.body.trim().is_empty() { "{}" } else { q.body })?
+                if rpc.client_streaming && !json.is_array() {
+                    fail Problem { message: "Provide a JSON array of messages for a client stream." }
+                }
+                let (tx, rx) = ch.bidi_stream(path, move opts)?
+                defer ch.release(rx)
+                if rpc.client_streaming {
+                    for i in 0..json.len() {
+                        let payload = encode_message(schema, rpc.input, json.at(i)?)?
+                        ch.send(tx, payload)?
+                    }
+                    ch.half_close(tx)?
+                } else {
+                    ch.send_last(tx, encode_message(schema, rpc.input, json)?)?
+                }
+                let result = Reply { status: "0 OK", ok: true }
+                let count: u64 = 0
+                while ch.recv(rx)? is .Some(data) {
+                    count += 1
+                    result.size += data.len()
+                    if count > 1000 || result.size > 8388608 {
+                        fail Problem { message: "Stream stopped at 1,000 messages or 8 MiB." }
+                    }
+                    let body = decode_message(schema, rpc.output, data)?
+                    if rpc.server_streaming {
+                        let _ = frames.try_send(body)
+                    } else {
+                        if count != 1 { fail Problem { message: "Unexpected extra reply." } }
+                        result.body = move body
+                    }
+                }
+                if count == 0 && !rpc.server_streaming { fail Problem { message: "Missing unary response." } }
+                if ch.headers(rx) is .Some(h) {
+                    result.headers = metadata_text(grpc.response_headers(.Identity, move h))
+                }
+                result.trailers = metadata_text(grpc.response_trailers(grpc.Status.ok(), ch.trailers(rx)))
+                return result
+            }
+        }
+    }
+    fail Problem { message: "No method $path in this schema." }
+}
+
+priv fn execute(q: Request, frames: std.sync.Channel<str>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Dns } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let start = std.perf.now_ns()
+        let reply = try {
+            if q.method == "gRPC" { invoke_rpc(q, frames)? } else { rest(q)? }
+        } catch {
+            Problem { message } => Reply { status: "Error", body: move message }
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Reply { status: "Invalid header" }
+            grpc.Status { code, message, .. } => Reply { status: "gRPC ${code.to_u8()}", body: move message }
+            std.json.Bad { .. } => Reply { status: "Invalid JSON", body: "Check the request message." }
+            http.BadUrl { .. } => Reply { status: "Invalid URL", body: "Use host:port or https://host:port." }
+            proto.Error { at, .. } => Reply { status: "Invalid protobuf", body: "Cannot decode byte $at." }
+            std.sys.IoError { path, .. } => Reply { status: "File error", body: "Unable to read $path." }
+            std.NotFound {} => Reply { status: "Missing input", body: "Check the schema path and request." }
+            std.Malformed { .. } | std.Overflow {} => Reply { status: "Invalid value", body: "Check the JSON field types and number ranges." }
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } |
+                tls.Error.Truncated { .. } | tls.Error.Io { .. } => Reply { status: "TLS error", body: "Check the certificate chain and TLS configuration." }
+        }
+        reply.ms = (std.perf.now_ns() - start) / 1000000
+        reply
+    }
+}
+
+test "file schemas resolve imports and select the service without code generation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("campus")?
+        std.sys.Fs.write("campus/student.proto",std.bytes.of_str(r#"
+            syntax = "proto3";
+            package gcc;
+            message Student { string name = 1; }
+        "#))?
+        std.sys.Fs.write("campus/greendale.proto",std.bytes.of_str(r#"
+            syntax = "proto3";
+            package gcc;
+            import "student.proto";
+            service Students { rpc Create(Student) returns (Student); }
+        "#))?
+        let schema = local_schema("campus/greendale.proto")?
+        assert schema.files.len() == 2
+        let found = false
+        for f in schema.files {
+            for service in f.services {
+                let method = service.methods[0]
+                assert method.name == "Create"
+                assert fields(schema,method.input)?[0].name == "name"
+                found = true
+            }
+        }
+        assert found
+    }
+}

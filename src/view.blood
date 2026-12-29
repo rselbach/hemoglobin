@@ -1,0 +1,776 @@
+namespace hemoglobin
+
+@derive(Copy, Eq)
+priv enum Window { Main }
+
+priv const BANNER_H: f32 = 108.0
+priv const BANNER_PAD: f32 = 20.0
+priv const ENVIRONMENT_H: f32 = 38.0
+priv const TABS_H: f32 = 48.0
+priv const RULE_H: f32 = 1.0
+priv const COMPOSER_PAD: f32 = 16.0
+priv const ADDRESS_H: f32 = 46.0
+priv const METHODS: [str; 8] = ["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS","gRPC"]
+
+priv fn ink() -> ui.Color { ui.Color.srgb(255,245,242,1.0) }
+priv fn muted() -> ui.Color { ui.Color.srgb(192,170,180,1.0) }
+priv fn dim() -> ui.Color { ui.Color.srgb(151,128,142,1.0) }
+priv fn edge() -> ui.Color { ui.Color.srgb(61,42,50,1.0) }
+priv fn paper() -> ui.Color { ui.Color.srgb(28,22,28,1.0) }
+priv fn back() -> ui.Color { ui.Color.srgb(20,15,20,1.0) }
+priv fn pink() -> ui.Color { ui.Color.srgb(255,126,147,1.0) }
+priv fn red() -> ui.Color { ui.Color.srgb(255,52,79,1.0) }
+priv fn mint() -> ui.Color { ui.Color.srgb(100,227,179,1.0) }
+priv fn amber() -> ui.Color { ui.Color.srgb(255,178,118,1.0) }
+priv fn violet() -> ui.Color { ui.Color.srgb(198,161,255,1.0) }
+
+priv fn environment_dot(mut v: ui.View<Msg>, index: u64) {
+    label(mut v,"●",match index % 3 { 0 => mint(), 1 => amber(), _ => violet() },10.0)
+}
+
+priv fn environment_label(mut v: ui.View<Msg>, name: str, width: f32, face: u8) {
+    let f = ui.Font.sized(13.0,face)
+    if v.measure_text(name,f) <= width { label(mut v,name,ink(),13.0,face); return }
+    // Keep distinguishing suffixes visible when environments share a long prefix.
+    let tail = name.floor_char_boundary(name.len()-std.num.min(name.len(),8u64))
+    let suffix = "…${name[tail..name.len()]}"
+    let available = width - v.measure_text(suffix,f)
+    let lo: u64 = 0
+    let hi = tail
+    while lo < hi {
+        let mid = (lo+hi+1)/2
+        if v.measure_text(name[0..name.floor_char_boundary(mid)],f) <= available { lo = mid }
+        else { hi = mid-1 }
+    }
+    label(mut v,"${name[0..name.floor_char_boundary(lo)]}$suffix",ink(),13.0,face)
+}
+
+priv fn method_color(m: str) -> ui.Color {
+    match m {
+        "POST" => amber()
+        "gRPC" => violet()
+        "PATCH" | "PUT" => ui.Color.srgb(133,189,255,1.0)
+        "DELETE" => pink()
+        _ => mint()
+    }
+}
+
+priv fn font(pt: f32, c: ui.Color, face: u8 = ui.FACE_REGULAR) -> ui.Style {
+    ui.Style { font: ui.Font.sized(pt,face), color: .Some(c), bg: .Some(ui.Color.clear()) }
+}
+
+priv fn surface(c: ui.Color, radius: f32 = 0.0, border: f32 = 0.0) -> ui.Style {
+    ui.Style { bg: .Some(c), radius, border_w: border, border: .Some(edge()), clip_children: true }
+}
+
+priv fn label(mut v: ui.View<Msg>, text: str, color: ui.Color = ink(), pt: f32 = 13.0, face: u8 = 0) {
+    v.label_styled(text, v.style(font(pt,color,face)))
+}
+
+priv fn push(mut v: ui.View<Msg>) { v.spacer("push", .Fill, .Fixed { pt: 1.0 }) }
+
+priv fn chevron(mut v: ui.View<Msg>, color: ui.Color, collapsed: bool = false) {
+    let symbol = if collapsed { "chevron.right" } else { "chevron.down" }
+    v.system_symbol("chevron",symbol,12.0,10.0,ui.FACE_SEMIBOLD,.Color { color })
+    v.decorative()
+}
+
+priv fn rule(mut v: ui.View<Msg>, key: str) {
+    v.rect(key, ui.Box { h: .Fixed { pt: RULE_H }, style: v.style(surface(edge())) })
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg, active: bool = false) {
+    let st = v.style(ui.Style {
+        hover_bg: .Some(edge()), radius: 5.0, pad: ui.Insets.xy(5.0,4.0)
+        ..font(13.0, if active { pink() } else { muted() }, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    })
+    v.button_box(key, title, .Hug, .Fixed { pt: 29.0 }, st, move msg)
+}
+
+priv fn field_spec(mut v: ui.View<Msg>, mono: bool = true) -> ui.FieldSpec {
+    ui.FieldSpec {
+        h: .Fixed { pt: 36.0 }
+        style: v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(11.0,7.0), caret_ink: .Some(pink())
+            ..font(14.0,ink(),if mono { ui.FACE_MONO } else { ui.FACE_REGULAR }) })
+    }
+}
+
+priv fn header(mut v: ui.View<Msg>, s: State) {
+    let w = v.width()
+    let glass = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(33,9,16,0.86)), border_w: 1.0
+        border: .Some(ui.Color.srgb(255,210,204,0.33)), radius: 20.0
+    })
+    v.stack("banner",ui.Box { h: .Fixed { pt: BANNER_H }, style: v.style(surface(ui.Color.srgb(80,8,22,1.0))) }) { mut v =>
+        if !s.art.banner.is_none() { v.image("cells",ui.Size.new(w,BANNER_H),s.art.banner) }
+        v.row("tools",ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(BANNER_PAD,0.0), gap: 10.0 }) { mut v =>
+            if !s.art.mark.is_none() { v.image("cell",ui.Size.new(42.0,42.0),s.art.mark) }
+            label(mut v,"Hemoglobin",ink(),30.0,ui.FACE_BOLD)
+            push(mut v)
+            v.row("find",ui.Box { w: .Fixed { pt: w*0.28 }, h: .Fixed { pt: 39.0 }, align: .Center, style: glass, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+                label(mut v,"⌕",ink(),20.0)
+                v.field("search","Search requests",s.search,field_spec(mut v,false)) { move text => .Search(move text) }
+            }
+            v.spacer("right",.Fill,.Fixed { pt: 1.0 })
+            let name = s.env.items[s.env.active].name
+            v.row("environment",ui.Box { w: .Hug, h: .Fixed { pt: ENVIRONMENT_H }, style: glass, pad: ui.Insets.xy(14.0,0.0), gap: 8.0, align: .Center }) { mut v =>
+                environment_dot(mut v,s.env.active)
+                environment_label(mut v,name,190.0,ui.FACE_SEMIBOLD)
+                chevron(mut v,ink())
+            }
+            picker_trigger(mut v,s.menu,.Environment,s.env.active,name)
+        }
+    }
+}
+
+priv fn leaf(mut v: ui.View<Msg>, q: Request, n: u64, selected: bool, history: bool) {
+    let fill = if selected { ui.Color.srgb(93,19,35,1.0) } else { ui.Color.clear() }
+    let st = v.style(ui.Style { hover_bg: .Some(if selected { fill } else { edge() }), ..surface(fill,7.0) })
+    v.row("request-$n",ui.Box { h: .Fixed { pt: 34.0 }, pad: ui.Insets.xy(10.0,0.0), gap: 6.0, style: st, align: .Center }) { mut v =>
+        let verb = if q.method == "DELETE" { "DEL" } else { q.method.clone() }
+        v.text_box("method",verb,.Fixed { pt: 42.0 },.Hug,v.style(font(11.5,method_color(q.method),ui.FACE_MONO)))
+        v.text_box("name",q.name,.Fill,.Hug,v.style(font(13.0,ink(),if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })))
+    }
+    v.on_click(if history { .OpenHistory(n) } else { .Select(n) })
+}
+
+priv fn sidebar_width(width: f32) -> f32 { std.num.clamp(width*0.195,208.0,274.0) }
+
+priv fn sidebar_toggle(mut v: ui.View<Msg>, visible: bool) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(edge()), radius: 6.0 })
+    v.row("toggle",ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        v.system_symbol("icon","sidebar.left",18.0,15.0,ui.FACE_MEDIUM,.Color { color: muted() })
+        v.decorative()
+    }
+    v.on_click(.ToggleSidebar)
+    v.describe_label(if visible { "Hide sidebar" } else { "Show sidebar" })
+    v.describe(if visible { ui.EXPANDED } else { 0u8 },"")
+}
+
+priv fn sidebar(mut v: ui.View<Msg>, s: State) {
+    let w = sidebar_width(v.width())
+    let art = v.height() > 690.0 && !s.art.side.is_none()
+    v.col("sidebar",ui.Box { w: .Fixed { pt: w }, h: .Fill, style: v.style(surface(ui.Color.srgb(26,14,21,1.0))) }) { mut v =>
+        v.row("library",ui.Box { h: .Fixed { pt: TABS_H }, align: .Center, gap: 2.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
+            sidebar_toggle(mut v,true)
+            button(mut v,"collections","Collections",.History(false),!s.history)
+            button(mut v,"history","History",.History(true),s.history)
+            push(mut v)
+            button(mut v,"add","＋",.Pick(.New))
+        }
+        rule(mut v,"library-rule")
+        v.scroll("tree",ui.Box { h: .Fill }) { mut v =>
+            v.col("items",ui.Box { pad: ui.Insets.all(11.0), gap: 3.0 }) { mut v =>
+                let filter = std.text.lower(s.search)
+                if s.history {
+                    if s.recent.is_empty() { label(mut v,"No requests sent yet",dim()) }
+                    for i in 0..s.recent.len() {
+                        let q = s.recent[i]
+                        if std.text.lower("${q.name} ${q.url}").contains(filter) { leaf(mut v,q,i,false,true) }
+                    }
+                } else {
+                    let groups: Vec<str> = []
+                    for tab in s.tabs {
+                        if !groups.contains(tab.request.folder) { groups.push(tab.request.folder.clone()) }
+                    }
+                    for i in 0..groups.len() {
+                        let name = groups[i]
+                        let hidden = s.folded.contains(name) && filter.is_empty()
+                        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(edge()), radius: 6.0 })
+                        v.row("group-$i",ui.Box { w: .Hug, h: .Fixed { pt: 35.0 }, pad: ui.Insets.xy(7.0,0.0), gap: 9.0, align: .Center, style: st }) { mut v =>
+                            chevron(mut v,ink(),hidden)
+                            label(mut v,"◇  $name",ink(),14.0,ui.FACE_SEMIBOLD)
+                        }
+                        v.on_click(.Group(name.clone()))
+                        v.describe_label(name)
+                        v.describe(if hidden { 0u8 } else { ui.EXPANDED },"")
+                        if !hidden {
+                            v.col("group-items-$i",ui.Box { pad: ui.Insets.xy(9.0,1.0) }) { mut v =>
+                                for j in 0..s.tabs.len() {
+                                    let q = s.tabs[j].request
+                                    if q.folder == name && std.text.lower("${q.name} ${q.url} ${q.rpc}").contains(filter) {
+                                        leaf(mut v,q,j,j==s.at,false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if art { v.image("cells",ui.Size.new(w, w*0.48),s.art.side) }
+    }
+}
+
+priv fn tabs(mut v: ui.View<Msg>, s: State) {
+    v.row("tabs",ui.Box { h: .Fixed { pt: TABS_H }, align: .Center, style: v.style(surface(back())) }) { mut v =>
+        if !s.sidebar {
+            v.row("restore",ui.Box { w: .Hug, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
+                sidebar_toggle(mut v,false)
+            }
+        }
+        let count: u64 = 0
+        for t in s.tabs { if t.visible { count += 1 } }
+        let width = std.num.max(1.0,std.num.min(202.0,(v.width()-330.0)/count.to_f32()))
+        for i in 0..s.tabs.len() {
+            let tab = s.tabs[i]
+            if !tab.visible { continue }
+            let active = i == s.at
+            let bg = if active { ui.Color.srgb(39,22,29,1.0) } else { back() }
+            v.col("tab-$i",ui.Box { h: .Fill, w: .Fixed { pt: width }, style: v.style(surface(bg)) }) { mut v =>
+                v.rect("indicator",ui.Box { h: .Fixed { pt: 2.0 }, style: v.style(surface(if active { red() } else { bg })) })
+                v.row("title",ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+                    v.row("open",ui.Box { h: .Fill, gap: 7.0, align: .Center }) { mut v =>
+                        if width > 140.0 { label(mut v,tab.request.method,method_color(tab.request.method),11.0,ui.FACE_MONO) }
+                        v.text_box("name",tab.request.name,.Fill,.Hug,v.style(font(13.0,if active { ink() } else { muted() })))
+                    }
+                    v.on_click(.Select(i))
+                    if width > 102.0 { button(mut v,"close",if tab.modified { "•" } else { "×" },.Close(i)) }
+                }
+            }
+        }
+        button(mut v,"new","＋",.Pick(.New))
+    }
+    rule(mut v,"tabs-rule")
+}
+
+priv fn method_index(method: str) -> u64 {
+    for i in 0..METHODS.len() { if METHODS[i] == method { return i } }
+    0
+}
+
+priv fn picker_trigger(mut v: ui.View<Msg>, menu: Menu, picker: Picker, selected: u64, name: str) {
+    let open = Menu.Dropdown(picker,selected)
+    v.on_click(.Pick(open))
+    v.on_key(.Down,ui.Mods {},.Pick(open))
+    v.describe_label(name)
+    v.describe(if menu is .Dropdown(active,_) && active == picker { ui.EXPANDED } else { 0u8 },"")
+}
+
+priv fn choice(picker: Picker, i: u64) -> Msg {
+    match picker {
+        .Method => .Method(METHODS[i].clone())
+        .Environment => .Environment(i)
+    }
+}
+
+priv fn environment_editor(mut v: ui.View<Msg>, s: State) {
+    let form = s.env_form
+    let creating = form.mode == .Create
+    v.col("editor",ui.Box { gap: 7.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        if form.mode == .ConfirmDelete {
+            label(mut v,"Delete environment?",ink(),15.0,ui.FACE_SEMIBOLD)
+            v.text_box("name",s.env.items[s.env.active].name,.Fill,.Hug,v.style(font(13.0,muted())))
+            if !form.error.is_empty() { label(mut v,form.error,pink()) }
+            v.row("actions",ui.Box { gap: 8.0 }) { mut v =>
+                push(mut v)
+                button(mut v,"cancel","Cancel",.Pick(.None))
+                button(mut v,"confirm","Delete",.DeleteEnvironment,true)
+            }
+            return
+        }
+        if creating { label(mut v,"New environment",ink(),15.0,ui.FACE_SEMIBOLD) }
+        else {
+            button(mut v,"new","＋  New environment",.NewEnvironment,true)
+            v.on_key(.Enter,ui.Mods {},.NewEnvironment)
+            rule(mut v,"separator")
+        }
+        let input = v.style(surface(back(),7.0,1.0))
+        label(mut v,"Name",muted(),12.0)
+        v.row("name",ui.Box { style: input }) { mut v =>
+            v.field("value","Environment name",form.name,field_spec(mut v,false)) { move t => .EnvironmentName(move t) }
+            v.on_key(.Enter,ui.Mods {},.SaveEnvironment)
+        }
+        v.row("title",ui.Box { align: .Center }) { mut v =>
+            label(mut v,"Base URL",muted(),12.0)
+            push(mut v)
+            label(mut v,"{{base}}",pink(),12.0,ui.FACE_MONO)
+        }
+        v.row("address",ui.Box { style: input }) { mut v =>
+            v.field("base","Base URL",form.base,field_spec(mut v)) { move t => .BaseUrl(move t) }
+            v.on_key(.Enter,ui.Mods {},.SaveEnvironment)
+        }
+        if !form.error.is_empty() { label(mut v,form.error,pink()) }
+        v.row("actions",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            if !creating && s.env.items.len() > 1 {
+                button(mut v,"delete","Delete…",.DeleteEnvironment)
+                v.on_key(.Enter,ui.Mods {},.DeleteEnvironment)
+            }
+            push(mut v)
+            button(mut v,"cancel","Cancel",.Pick(.None))
+            v.on_key(.Enter,ui.Mods {},.Pick(.None))
+            let save = v.style(ui.Style { bg: .Some(ui.Color.srgb(182,20,50,1.0)), hover_bg: .Some(red()),
+                radius: 6.0, pad: ui.Insets.xy(14.0,6.0), ..font(13.0,ink(),ui.FACE_SEMIBOLD) })
+            v.button_box("save","Save",.Hug,.Fixed { pt: 30.0 },save,.SaveEnvironment)
+            v.on_key(.Enter,ui.Mods {},.SaveEnvironment)
+        }
+    }
+}
+
+priv fn dropdown(mut v: ui.View<Msg>, s: State, picker: Picker, cursor: u64) {
+    let env = picker == .Environment
+    let width = if env { 332.0 } else { 144.0 }
+    let left = if env { v.width()-BANNER_PAD-width }
+        else { COMPOSER_PAD + if s.sidebar { sidebar_width(v.width()) } else { 0.0 } }
+    let top = if env { (BANNER_H+ENVIRONMENT_H)/2.0 + 5.0 }
+        else { BANNER_H + TABS_H + RULE_H + COMPOSER_PAD + ADDRESS_H + 5.0 }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack(if env { "environments" } else { "methods" },ui.Box { h: .Fill, style: layer }) { mut v =>
+        v.rect("backdrop",ui.Box { h: .Fill, style: v.style(surface(ui.Color.clear())) })
+        v.on_click(.Pick(.None))
+        v.decorative()
+        v.key(.Escape,ui.Mods {},.Pick(.None))
+        if !env { v.key(.Tab,ui.Mods {},.Pick(.None)) }
+        let n = if env { s.env.items.len() } else { METHODS.len() }
+        let show_list = !env || s.env_form.mode == .Edit
+        if show_list {
+            v.key(.Up,ui.Mods {},.Pick(.Dropdown(picker,(cursor+n-1)%n)))
+            v.key(.Down,ui.Mods {},.Pick(.Dropdown(picker,(cursor+1)%n)))
+            v.key(.Enter,ui.Mods {},choice(picker,cursor))
+            if !env { v.key(.Space,ui.Mods {},choice(picker,cursor)) }
+        }
+        if env && s.env_form.mode != .ConfirmDelete {
+            v.key(.Char { ch: 's' },ui.Mods { cmd: true },.SaveEnvironment)
+            v.key(.Char { ch: 's' },ui.Mods { ctrl: true },.SaveEnvironment)
+        }
+        v.col("anchor",ui.Box { pad: ui.Insets { left, top, specified: true } }) { mut v =>
+            let panel = v.style(ui.Style { overlay: true, blocks_input: true, shadow_blur: 16.0,
+                shadow_dy: 5.0, shadow_alpha: 0.35, ..surface(paper(),10.0,1.0) })
+            v.col("options",ui.Box { w: .Fixed { pt: width }, pad: ui.Insets.all(5.0), style: panel }) { mut v =>
+                if show_list {
+                    if env && n > 8 {
+                        v.scroll("list",ui.Box { h: .Fixed { pt: 240.0 } }) { mut v =>
+                            v.col("rows",ui.Box {}) { mut v => picker_rows(mut v,s,picker,cursor,n) }
+                        }
+                    } else { picker_rows(mut v,s,picker,cursor,n) }
+                }
+                if env { environment_editor(mut v,s) }
+            }
+        }
+    }
+}
+
+priv fn picker_rows(mut v: ui.View<Msg>, s: State, picker: Picker, cursor: u64, n: u64) {
+    let env = picker == .Environment
+    for i in 0..n {
+        let name = if env { s.env.items[i].name.clone() } else { METHODS[i].clone() }
+        let selected = if env { i == s.env.active } else { name == s.tabs[s.at].request.method }
+        let fill = if i == cursor { edge() } else { ui.Color.clear() }
+        let st = v.style(ui.Style { bg: .Some(fill), radius: 6.0 })
+        v.row(if env { "env-$i" } else { name.clone() },ui.Box { h: .Fixed { pt: 30.0 }, pad: ui.Insets.xy(10.0,0.0), gap: 8.0, align: .Center, style: st }) { mut v =>
+            if env {
+                environment_dot(mut v,i)
+                environment_label(mut v,name,250.0,ui.FACE_MEDIUM)
+            } else { label(mut v,name,method_color(name),13.0,ui.FACE_MONO) }
+            if selected {
+                push(mut v)
+                v.system_symbol("checked","checkmark",14.0,11.0,ui.FACE_SEMIBOLD,.Color { color: ink() })
+                v.decorative()
+            }
+        }
+        v.on_click(choice(picker,i))
+        if i != cursor {
+            v.on_input_masked(ui.InputMask.of(.Move)) { move _ev => .Send(.Pick(.Dropdown(picker,i))) }
+        }
+        v.describe_label(name)
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+    }
+}
+
+priv fn compose(mut v: ui.View<Msg>, s: State) {
+    let q = s.tabs[s.at].request
+    let rpc = q.method == "gRPC"
+    v.row("composer",ui.Box { gap: 12.0, pad: ui.Insets.all(COMPOSER_PAD), align: .Center }) { mut v =>
+        v.row("address",ui.Box { h: .Fixed { pt: ADDRESS_H }, align: .Center, style: v.style(surface(paper(),9.0,1.0)) }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(ui.Color.srgb(46,28,31,1.0)), hover_bg: .Some(edge()) })
+            v.row("method",ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(14.0,0.0), gap: 12.0, align: .Center, style: st }) { mut v =>
+                let color = method_color(q.method)
+                label(mut v,q.method,color,14.0,ui.FACE_MONO)
+                chevron(mut v,color)
+            }
+            picker_trigger(mut v,s.menu,.Method,method_index(q.method),q.method)
+            v.field("url-${s.at}", if rpc { "host:port" } else { "Request URL" },q.url,field_spec(mut v)) { move t => .Url(move t) }
+            if rpc {
+                v.field("rpc-${s.at}","package.Service/Method",q.rpc,field_spec(mut v)) { move t => .Rpc(move t) }
+            }
+        }
+        let style = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.srgb(255,69,88,1.0), to: ui.Color.srgb(223,17,50,1.0), vertical: true }),
+            bg: .Some(red()), text_align: .Some(.Center), pad: ui.Insets.xy(4.0,13.0), radius: 9.0, hover_color: .Some(ink()), ..font(14.0,ink(),ui.FACE_BOLD) })
+        let title = if s.running { "■   Cancel" } else if rpc { "▷   Invoke" } else { "➤   Send" }
+        v.button_box("run",title,.Fixed { pt: 114.0 },.Fixed { pt: ADDRESS_H },style,.Send)
+    }
+    match s.menu {
+        .None | .Dropdown(_,_) => ()
+        _ => v.row("menu",ui.Box { pad: ui.Insets.xy(17.0,7.0), gap: 9.0, align: .Center }) { mut v =>
+            match s.menu {
+                .New => {
+                    button(mut v,"http","New REST request",.New("GET"))
+                    button(mut v,"grpc","New gRPC request",.New("gRPC"))
+                }
+                .Delete => {
+                    label(mut v,"Delete ${q.name} from this collection?")
+                    button(mut v,"delete","Delete",.Delete,true)
+                }
+                .None | .Dropdown(_,_) => ()
+            }
+            button(mut v,"done","Done",.Pick(.None))
+        }
+    }
+}
+
+priv fn code_color(text: str) -> ui.Color {
+    let token = text.trim()
+    if token.starts_with("\"") { return ui.Color.srgb(249,212,172,1.0) }
+    if token.starts_with("true") || token.starts_with("false") || token.starts_with("null") { return violet() }
+    if !token.is_empty() && ((token.byte(0) >= '0' && token.byte(0) <= '9') || token.starts_with("-")) { return amber() }
+    ink()
+}
+
+priv fn line_text(mut v: ui.View<Msg>, line: str, at: u64, e: Editor, edit: bool) {
+    let end = at + line.len()
+    let caret = e.sel.caret
+    if edit && e.focused && caret >= at && caret <= end && line.is_char_boundary(caret-at) {
+        let split = caret - at
+        label(mut v,"${line[0..split]}│${line[split..line.len()]}",ink(),14.0,ui.FACE_MONO)
+        return
+    }
+    let sep = line.find("\":") ?? line.len()
+    if sep < line.len() {
+        label(mut v,line[0..sep+1],pink(),14.0,ui.FACE_MONO)
+        label(mut v,":",ink(),14.0,ui.FACE_MONO)
+        let value = line[sep+2..line.len()]
+        label(mut v,value,code_color(value),14.0,ui.FACE_MONO)
+    } else { label(mut v,line,code_color(line),14.0,ui.FACE_MONO) }
+}
+
+priv fn code_area(mut v: ui.View<Msg>, text: str, e: Editor, edit: bool, id: str) {
+    v.scroll("scroll-$id",ui.Box { h: .Fill }) { mut v =>
+        v.col("code",ui.Box { h: .Hug, min_h: 195.0, style: v.style(surface(ui.Color.clear())) }) { mut v =>
+            let at: u64 = 0
+            let number: u64 = 1
+            while at <= text.len() {
+                let end = line_end(text, at)
+                let selected = edit && e.focused && !e.sel.is_empty() && e.sel.start() <= end && e.sel.end() > at
+                let fill = if selected { ui.Color.srgb(73,38,55,1.0) } else { ui.Color.clear() }
+                v.row("line-$number",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, style: v.style(surface(fill)) }) { mut v =>
+                    v.spacer("margin",.Fixed { pt: 13.0 },.Fill)
+                    v.text_box("number","$number",.Fixed { pt: 35.0 },.Hug,v.style(font(12.0,dim(),ui.FACE_MONO)))
+                    line_text(mut v,text[at..end],at,e,edit)
+                }
+                if number >= 1500 && end < text.len() {
+                    label(mut v,"Display limit reached. Copy to get all lines.",muted())
+                    break
+                }
+                number += 1
+                at = end + 1
+            }
+        }
+        if edit {
+            v.on_input(|move ev| match ev.kind {
+                .Down { .. } | .Focus | .Blur | .Key { .. } | .Text { .. } => .Send(.Input(move ev))
+                _ => .Pass
+            })
+        }
+    }
+}
+
+priv fn panel_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(35,24,30,1.0), to: paper(), vertical: true })
+        ..surface(paper(),12.0,1.0)
+    })
+}
+
+priv fn request_pane(mut v: ui.View<Msg>, s: State) {
+    let q = s.tabs[s.at].request
+    let rpc = q.method == "gRPC"
+    v.col("request",ui.Box { h: .Fill, style: panel_style(mut v) }) { mut v =>
+        v.row("heading",ui.Box { h: .Fixed { pt: 54.0 }, pad: ui.Insets.xy(16.0,0.0), gap: 8.0, align: .Center }) { mut v =>
+            label(mut v,"↗",red(),20.0)
+            label(mut v,"Request",ink(),18.0,ui.FACE_SEMIBOLD)
+            push(mut v)
+            button(mut v,"save","▣  Save",.Panel(.Save),s.panel==.Save)
+        }
+        v.row("tabs",ui.Box { gap: 6.0, pad: ui.Insets.xy(12.0,3.0), align: .Center }) { mut v =>
+            button(mut v,"body",if rpc { "Message" } else { "Body" },.Panel(.Body),s.panel==.Body)
+            if rpc { button(mut v,"schema","Schema",.Panel(.Schema),s.panel==.Schema) }
+            else { button(mut v,"params","Params",.Panel(.Params),s.panel==.Params) }
+            let n = if q.headers.is_empty() { "" } else { "  ${q.headers.lines().len()}" }
+            button(mut v,"headers",if rpc { "Metadata$n" } else { "Headers$n" },.Panel(.Headers),s.panel==.Headers)
+            button(mut v,"auth","Auth",.Panel(.Auth),s.panel==.Auth)
+        }
+        rule(mut v,"tabs-rule")
+        match s.panel {
+            .Save => v.col("save-form",ui.Box { pad: ui.Insets.all(16.0), gap: 8.0 }) { mut v =>
+                label(mut v,"Request name",muted())
+                v.field("title","Name",q.name,field_spec(mut v,false)) { move t => .Title(move t) }
+                label(mut v,"Collection",muted())
+                v.field("folder","Collection",q.folder,field_spec(mut v,false)) { move t => .Folder(move t) }
+                v.row("actions",ui.Box { gap: 15.0 }) { mut v =>
+                    button(mut v,"write","Save collection",.Save,true)
+                    button(mut v,"remove","Delete request",.Pick(.Delete))
+                }
+                v.text_box("note","Saves requests locally as plain text. Bearer tokens, Authorization, Cookie and X-API-Key are omitted.",.Fill,.Hug,v.style(font(12.0,muted())))
+            }
+            .Schema => v.col("source",ui.Box { pad: ui.Insets.all(16.0), gap: 9.0 }) { mut v =>
+                label(mut v,"Local .proto file",ink(),14.0,ui.FACE_SEMIBOLD)
+                v.field("path","Absolute path (optional)",q.schema,field_spec(mut v)) { move t => .Schema(move t) }
+                v.text_box("help","Leave blank for server reflection. Enter the full service and method above, for example grpc.health.v1.Health/Check.",.Fill,.Hug,v.style(font(13.0,muted())))
+            }
+            .Params => v.col("params",ui.Box { pad: ui.Insets.all(16.0), gap: 9.0 }) { mut v =>
+                label(mut v,"Query string",muted())
+                v.field("query","name=value&…",query(q.url),field_spec(mut v)) { move t => .Query(move t) }
+            }
+            _ => {
+                v.row("format",ui.Box { h: .Fixed { pt: 44.0 }, pad: ui.Insets.xy(16.0,0.0), align: .Center, gap: 10.0 }) { mut v =>
+                    let mode = match s.panel {
+                        .Auth => "Bearer token · session only"
+                        .Headers => "Name: value · one per line"
+                        _ => "{}  JSON / Text"
+                    }
+                    label(mut v,mode,muted(),12.0)
+                    push(mut v)
+                    if s.panel == .Body { button(mut v,"pretty","≡  Format",.Format) }
+                    if s.panel != .Auth { button(mut v,"copy","⧉",.Copy(false)) }
+                }
+                if s.panel == .Auth {
+                    let mask = ""
+                    for _ in 0..s.edit.doc.len() { mask.push("*") }
+                    code_area(mut v,mask,s.edit,true,"token")
+                } else { code_area(mut v,s.edit.doc.text(),s.edit,true,"input-${s.at}") }
+            }
+        }
+    }
+}
+
+priv fn response_pane(mut v: ui.View<Msg>, s: State) {
+    let tab = s.tabs[s.at]
+    let r = tab.reply
+    let rpc = tab.request.method == "gRPC"
+    v.col("response",ui.Box { h: .Fill, style: panel_style(mut v) }) { mut v =>
+        v.row("heading",ui.Box { h: .Fixed { pt: 54.0 }, pad: ui.Insets.xy(16.0,0.0), gap: 8.0, align: .Center }) { mut v =>
+            label(mut v,"↙",red(),20.0)
+            label(mut v,"Response",ink(),18.0,ui.FACE_SEMIBOLD)
+            push(mut v)
+            if !r.status.is_empty() {
+                let bg = if r.ok { ui.Color.srgb(26,55,48,1.0) } else { ui.Color.srgb(65,27,39,1.0) }
+                v.label_styled(r.status,v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(9.0,5.0), radius: 14.0,
+                    ..font(12.0,if r.ok { mint() } else { pink() },ui.FACE_SEMIBOLD) }))
+                if r.ok || r.size > 0 {
+                    label(mut v,"${r.ms} ms",muted(),12.0)
+                    label(mut v,"${r.size} B",muted(),12.0)
+                }
+            }
+        }
+        v.row("sections",ui.Box { gap: 9.0, pad: ui.Insets.xy(12.0,3.0) }) { mut v =>
+            button(mut v,"body",if rpc { "Message" } else { "Body" },.Output(.Body),s.output==.Body)
+            button(mut v,"headers",if rpc { "Metadata" } else { "Headers" },.Output(.Headers),s.output==.Headers)
+            if rpc { button(mut v,"trailers","Trailers",.Output(.Trailers),s.output==.Trailers) }
+        }
+        rule(mut v,"rule")
+        if r.status.is_empty() {
+            v.col("empty",ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                label(mut v,if rpc { "⇄" } else { "{ }" },dim(),26.0,ui.FACE_MONO)
+                label(mut v,if rpc { "Invoke a method to see the result" } else { "Send a request to see the response" },muted())
+            }
+        } else {
+            v.row("format",ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+                if s.output == .Body {
+                    button(mut v,"mode",if s.compact { "Raw  ▾" } else { "Pretty  ▾" },.Compact)
+                }
+                push(mut v)
+                button(mut v,"copy","⧉  Copy",.Copy(true))
+            }
+            code_area(mut v,output_text(s),s.edit,false,"reply-${s.at}")
+        }
+    }
+}
+
+priv fn workspace(mut v: ui.View<Msg>, s: State) {
+    v.col("root",ui.Box { h: .Fill, style: v.style(surface(back())) }) { mut v =>
+        header(mut v,s)
+        v.row("workspace",ui.Box { h: .Fill }) { mut v =>
+            if s.sidebar { sidebar(mut v,s) }
+            v.col("main",ui.Box { h: .Fill }) { mut v =>
+                tabs(mut v,s)
+                compose(mut v,s)
+                if !s.notice.is_empty() { label(mut v,s.notice,pink()) }
+                v.row("panes",ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0, specified: true } }) { mut v =>
+                    request_pane(mut v,s)
+                    response_pane(mut v,s)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw(_id: Window, s: State, mut v: ui.View<Msg>) {
+    v.stack("window",ui.Box.fill()) { mut v =>
+        workspace(mut v,s)
+        if s.menu is .Dropdown(picker,cursor) { dropdown(mut v,s,picker,cursor) }
+    }
+    v.key(.Enter,ui.Mods { cmd: true },.Send)
+    v.key(.Enter,ui.Mods { ctrl: true },.Send)
+    v.key(.Char { ch: 's' },ui.Mods { cmd: true },.Save)
+    v.key(.Char { ch: 's' },ui.Mods { ctrl: true },.Save)
+}
+
+priv fn windows(_s: State, mut sh: ui.app.Shell<Window, Msg>) {
+    sh.window_with(.Main,"Hemoglobin",ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size.new(1320.0,850.0), min: .Some(ui.Size.new(1000.0,640.0)), close: .Ask }
+    })
+    sh.on_close(.Quit)
+}
+
+priv fn test_draw(state: State, mut v: ui.View<Msg>) { draw(.Main,state,mut v) }
+
+priv fn test_update(mut state: State, move msg: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut state,move msg,mut c)
+    c
+}
+
+test "the same click hides and restores the sidebar at minimum width" {
+    let scene = ui.Scene.open<Msg>(512,1000.0,640.0)
+    defer scene.close()
+    let shell = ui.Window.headless(.Dark)
+    let s = new_state(starters())
+    let workspace = ui.key("window").child("root").child("workspace")
+    let sidebar = workspace.child("sidebar")
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    let .Some(toggle) = scene.rect_of(sidebar.child("library").child("toggle")) else { assert false; return }
+    let x = toggle.x + toggle.w / 2.0
+    let y = toggle.y + toggle.h / 2.0
+    for visible in [false,true] {
+        scene.input_with(mut s,.Down { x, y },test_draw,test_update)
+        scene.input_with(mut s,.Up { x, y },test_draw,test_update)
+        let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+        assert s.sidebar == visible
+        assert scene.rect_of(sidebar).is_some() == visible
+    }
+}
+
+test "environment dropdown keeps the panes fixed and edits only the selected base URL" {
+    provide { std.sys.MemFs } { test_environment_picker() }
+}
+
+priv fn test_environment_picker() needs { std.sys.Fs } {
+    let scene = ui.Scene.open<Msg>(512,1000.0,640.0)
+    defer scene.close()
+    let shell = ui.Window.headless(.Dark)
+    let s = new_state(starters())
+    s.notice = "Collection saved"
+    let window = ui.key("window")
+    let root = window.child("root")
+    let trigger = root.child("banner").child("tools").child("environment")
+    let panes = root.child("workspace").child("main").child("panes")
+    let options = window.child("environments").child("anchor").child("options")
+    let field = options.child("editor").child("address").child("base")
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    let .Some(before) = scene.rect_of(panes) else { assert false; return }
+    let .Some(button) = scene.rect_of(trigger) else { assert false; return }
+    scene.input_with(mut s,.Activate { id: trigger },test_draw,test_update)
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    let .Some(menu) = scene.rect_of(options) else { assert false; return }
+    assert menu.right() == button.right() && menu.y >= button.bottom()
+    assert scene.rect_of(panes) == .Some(before)
+    for key in [ui.KeyIn.Down,ui.KeyIn.Enter] {
+        scene.input_with(mut s,.Key { key },test_draw,test_update)
+        if s.pending_env is .Some(_) { persist_environments(mut s,"home"); scene.invalidate() }
+        let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    }
+    assert s.env.active == 1 && s.menu == .None
+    scene.input_with(mut s,.Activate { id: trigger },test_draw,test_update)
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    let .Some(input) = scene.rect_of(field) else { assert false; return }
+    for ev in [
+        ui.Input.Down { x: input.x+15.0, y: input.y+15.0 }
+        ui.Input.Up { x: input.x+15.0, y: input.y+15.0 }
+        ui.Input.Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }
+        ui.Input.Commit { text: "http://localhost:9090" }
+        ui.Input.Key { key: .Enter }
+    ] {
+        scene.input_with(mut s,ev,test_draw,test_update)
+        if s.pending_env is .Some(_) { persist_environments(mut s,"home"); scene.invalidate() }
+        let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+        assert scene.rect_of(panes) == .Some(before)
+    }
+    assert s.menu == .None && s.env.active == 1
+    assert resolved(s).url == "http://localhost:9090/v1/students"
+    scene.input_with(mut s,.Activate { id: trigger },test_draw,test_update)
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    let .Some(dev) = scene.rect_of(options.child("env-0")) else { assert false; return }
+    scene.input_with(mut s,.Down { x: dev.x+15.0, y: dev.y+15.0 },test_draw,test_update)
+    scene.input_with(mut s,.Up { x: dev.x+15.0, y: dev.y+15.0 },test_draw,test_update)
+    persist_environments(mut s,"home"); scene.invalidate()
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    assert s.menu == .None && s.env.active == 0
+    assert resolved(s).url == "http://localhost:8080/v1/students"
+    assert s.env.items[1].base == "http://localhost:9090"
+    let editor = options.child("editor")
+    for ev in [
+        ui.Input.Activate { id: trigger }
+        ui.Input.Activate { id: editor.child("new") }
+        ui.Input.Focus { id: editor.child("name").child("value") }
+        ui.Input.Commit { text: "Greendale" }
+        ui.Input.Focus { id: field }
+        ui.Input.Commit { text: "https://greendale.example" }
+        ui.Input.Activate { id: editor.child("actions").child("save") }
+    ] {
+        scene.input_with(mut s,ev,test_draw,test_update)
+        if s.pending_env is .Some(_) { persist_environments(mut s,"home"); scene.invalidate() }
+        let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+        assert scene.rect_of(panes) == .Some(before)
+    }
+    assert s.menu == .None && s.env.active == 2
+    assert s.env.items[2].name == "Greendale"
+    assert resolved(s).url == "https://greendale.example/v1/students"
+}
+
+test "method dropdown overlays the panes and accepts mouse and keyboard input" {
+    let window = ui.key("window")
+    let main = window.child("root").child("workspace").child("main")
+    let trigger = main.child("composer").child("address").child("method")
+    let options = window.child("methods").child("anchor").child("options")
+    let panes = main.child("panes")
+    let scene = ui.Scene.open<Msg>(512,1000.0,640.0)
+    defer scene.close()
+    let shell = ui.Window.headless(.Dark)
+    let s = new_state(starters())
+    s.notice = "Collection saved"
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    let .Some(before) = scene.rect_of(panes) else { assert false; return }
+    let .Some(button) = scene.rect_of(trigger) else { assert false; return }
+    let open = ui.Input.Activate { id: trigger }
+    for ev in [open.clone(),ui.Input.Key { key: .Escape },open.clone()] {
+        scene.input_with(mut s,ev,test_draw,test_update)
+        let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+        assert scene.rect_of(panes) == .Some(before)
+        if ev is .Key { .. } { assert s.menu == .None }
+        else { assert s.menu is .Dropdown(.Method,_) }
+    }
+    let .Some(menu) = scene.rect_of(options) else { assert false; return }
+    assert menu.x == button.x && menu.y >= button.bottom() && menu.y < before.y
+    let .Some(rpc) = scene.rect_of(options.child("gRPC")) else { assert false; return }
+    let x = rpc.x + 12.0
+    let y = rpc.y + rpc.h / 2.0
+    scene.input_with(mut s,.Move { x, y },test_draw,test_update)
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    assert s.menu == .Dropdown(.Method,method_index("gRPC")) && s.tabs[s.at].request.method == "POST"
+    scene.input_with(mut s,.Down { x, y },test_draw,test_update)
+    scene.input_with(mut s,.Up { x, y },test_draw,test_update)
+    assert s.menu == .None && s.tabs[s.at].request.method == "gRPC"
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    for ev in [open.clone(),ui.Input.Key { key: .Down },ui.Input.Key { key: .Enter }] {
+        scene.input_with(mut s,ev,test_draw,test_update)
+        let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    }
+    assert s.menu == .None && s.tabs[s.at].request.method == "GET"
+    scene.input_with(mut s,.Down { x: button.x+12.0, y: button.y+12.0 },test_draw,test_update)
+    scene.input_with(mut s,.Up { x: button.x+12.0, y: button.y+12.0 },test_draw,test_update)
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},test_draw)
+    assert s.menu is .Dropdown(.Method,_)
+    let .Some(send) = scene.rect_of(main.child("composer").child("run")) else { assert false; return }
+    scene.input_with(mut s,.Down { x: send.x+10.0, y: send.y+10.0 },test_draw,test_update)
+    scene.input_with(mut s,.Up { x: send.x+10.0, y: send.y+10.0 },test_draw,test_update)
+    assert s.menu == .None && !s.running
+}
